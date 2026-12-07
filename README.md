@@ -1,0 +1,75 @@
+# dsh-context-compactor
+
+给 DeepSeek Harness 的上下文裁剪插件：让模型自己决定什么时候压、压哪一段。
+
+Manual context trimming for DeepSeek Harness — inspect the surface, cut a chosen range, keep the original in a shadow archive.
+
+## 它解决什么
+
+宿主自带的压缩按固定阈值切（默认 69.3%），切的是轮次，不看内容。这个插件换一个做法：
+
+- 给模型一份清单，看清每轮的 token、类型（对话 / 工具调用 / 工具输出）；
+- 让模型按区间裁，裁掉的原文先落到 shadow 存档，可查、可恢复；
+- 可选自动裁剪：turn/end 后压力过线时，按最旧优先自动裁一段；
+- 可选接管开关：运行时把官方 compaction-basic 的 config.auto 改成 false，不用改预设、不用写 disabled。
+
+不替换压缩引擎，不伪造 compaction/start、compaction/summary、compaction/end，/compact 照常可用。
+
+## 安装
+
+```sh
+dsh plugin --profile <profile> add <本仓库路径或 .tgz>
+```
+
+桌面端也可以走「插件 → 添加插件」，填安装包绝对路径。安装后重启 profile 生效。
+
+## 工具
+
+### context_inspect
+
+只读。列出当前会话最近 N 轮的上下文清单：序号、事件 seq、轮次、角色、类型、每条 token、累积 token、一句话预览。第 1 条系统提示会被标出来，它不能裁剪。
+
+### context_trim
+
+按范围裁剪，三种方式三选一：from_index/to_index（清单序号，含端点）、from_seq/to_seq（事件 seq）、from_token/to_token（累积 token 区间）。默认 dry_run: true，只校验并报告；传 dry_run: false 才执行。
+
+可选 intent：写一句「裁这段时我在追什么」，进 shadow 头部和替身消息，不生成摘要。
+
+执行顺序是「先写 shadow，成功后才动会话」：存档写失败会直接报错，会话保持原样。
+
+边界规则：不能选中第 1 条系统提示；起点、终点都必须落在工具调用配对平衡的位置；范围必须在当前 surface 上连续。
+
+### context_shadow
+
+list 列存档，read 读原文，search 按关键词搜，find_seq 按事件 seq 找，restore 把原文作为 user 消息放回上下文末尾（要 confirm: true，会花 token）。
+
+## 配置
+
+```yaml
+- id: context-compactor
+  name: dsh-context-compactor
+  config:
+    shadowDir: D:\path\to\shadow      # 可选，默认 ~/.dsh/context-compactor/shadow
+    autoTrimEnabled: true             # 可选，默认 true
+    autoTrimThreshold: 0.69           # 可选，默认 0.69
+```
+
+autoTrimThreshold 是压力比例（surface token / 上下文窗口）。到线后从 #2 开始找第一个配对平衡、累计释放 ≥ 10% 的终点裁掉；同一会话两次自动裁剪至少隔 5 分钟。
+
+## 原理
+
+- 自动裁剪监听 session/event 的 turn/end，用 tokenMeter.measure() 算压力，setImmediate 里执行，避免和当前事件发布重入。
+- 裁剪落点是 session.append('user/message', ..., { surfaceOp: { op: 'replace', startSeq, endSeq } })，这是 dsh-session 的公开事件入口，与官方压缩替换 surface 用同一机制。
+- 关闭官方自动压缩用的是 internal/config 全局钩子：配置树解析完、插件加载前，把 name === '@deepseek-ai/dsh-compaction-basic' 的行只改 config.auto = false，保留 id、name 和其他字段；幂等，不写 disabled。
+- cordis.patch.yml 给四个 preset 行加了 inject: [contextCompactorGate]，插件 apply 时 provide 这个 gate，保证钩子早于 preset 解析。
+
+## 限制
+
+- 只支持在当前 agent 会话里调用（需要 exec.agent.session）。
+- 自动裁剪只在 turn/end 触发；没有全局队列，多会话同时过线时各自冷却。
+- 并发调用两个 context_trim 时，后一个的清单可能过期，会报错而不是静默改错。
+- shadow 搜索是同步读文件，MB 级存档没有索引。
+
+## License
+
+MIT
