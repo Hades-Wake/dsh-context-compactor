@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "上下文裁剪",
+    "description": "让模型自己查看上下文清单、按消息或 token 区间裁掉指定的一段，原文先存进 shadow 存档，可以查阅和恢复。",
+    "detail": "docs/DETAIL.md"
+  }
+}
