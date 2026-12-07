@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Context compactor",
+    "description": "Lets the model inspect the context surface and trim a chosen range, keeping the original text in a shadow archive that can be read and restored.",
+    "detail": "docs/DETAIL.md"
+  }
+}
