@@ -1,0 +1,19 @@
+- insert:
+    - id: context-compactor
+      name: dsh-context-compactor
+      config: {}
+
+# 让四个预设等 gate 服务出现后再解析自己的配置。
+# 没有这道屏障，internal/config 钩子可能晚于 preset 解析，
+# compaction-basic 的 auto:false 就改不到。
+- id: preset-standard
+  inject: [contextCompactorGate]
+
+- id: preset-ptc
+  inject: [contextCompactorGate]
+
+- id: preset-minimal
+  inject: [contextCompactorGate]
+
+- id: preset-cordis
+  inject: [contextCompactorGate]
