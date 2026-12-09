@@ -59,7 +59,7 @@ dsh plugin --profile <profile> add <解压出来的目录>
 dsh plugin --profile <profile> add github:Hades-Wake/dsh-context-compactor#v0.1.4
 ```
 
-回退也是同一个写法，换个 tag 号就行。要更细的粒度也可以 pin commit：`v0.1.4` 这个 tag 指向 `e4dfb38b`（里面的 `index.js` 跟 `bf306b5d` 是同一份，只差 README 一个提交）。
+回退也是同一个写法，换个 tag 号就行。要更细的粒度也可以 pin commit（`#<sha>`），具体 sha 去 commits 页或 `api.github.com/repos/Hades-Wake/dsh-context-compactor/commits/main` 拿。
 
 **最稳的用法**：`autoTrimEnabled: false` 关掉自动触发，只把它当「看清上下文 + 手动裁一段 + 原文可查」的工具；确认手动路径稳定了，再考虑开自动。
 
