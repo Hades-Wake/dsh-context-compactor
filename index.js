@@ -375,6 +375,9 @@ function buildInventory(session, meter) {
       turn: turns.get(event.seq) ?? 0,
       role: roleOf(event),
       kind: kindOf(event, message),
+      // 我们自己写进去的替身消息也是 user/message，标出来，
+      // 免得「取开头一条用户消息」时取到自己的替身消息、指回自己。
+      isReplacement: event?.data?.source?.kind === SOURCE_KIND,
       tokens,
       cumBefore: before,
       cumAfter: cumulative,
@@ -1138,7 +1141,9 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
 
   // 替身消息只写「已裁掉 N 条」会丢掉任务目标（被裁的 #2 往往就是最初那条需求），
   // 所以把开头一条用户消息的片段带上，给后来的自己留个线索。
-  const firstUser = inventory.items.find((item) => item.index >= 2 && item.role === 'user' && item.preview);
+  const firstUser = inventory.items.find(
+    (item) => item.index >= 2 && item.role === 'user' && item.preview && !item.isReplacement,
+  );
   const opener = firstUser ? `；开头是「${firstUser.preview.slice(0, 40)}」` : '';
   const intent = `自动：压力 ${(pressure.ratio * 100).toFixed(1)}%${opener}`;
   const result = await performTrim(ctx, root, session, inventory, plan.startIdx, plan.endIdx, {
