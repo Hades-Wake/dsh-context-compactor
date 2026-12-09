@@ -38,8 +38,8 @@ const OFFICIAL_ENGINE = '@deepseek-ai/dsh-compaction-basic';
 const GATE_SERVICE = 'contextCompactorGate';
 
 /** 自动裁剪：默认阈值、每次至少释放的比例、同一会话冷却。 */
-const AUTO_THRESHOLD_DEFAULT = 0.69;
-const AUTO_RELEASE_RATIO = 0.10;
+const AUTO_THRESHOLD_DEFAULT = 0.70;
+const AUTO_RELEASE_RATIO = 0.13;
 const AUTO_COOLDOWN_MS = 5 * 60 * 1000;
 
 const SURFACE_EVENT_TYPES = new Set([

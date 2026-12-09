@@ -69,10 +69,10 @@ dsh plugin --profile <profile> add <本仓库路径或 .tgz>
   config:
     shadowDir: D:\path\to\shadow      # 可选，默认 ~/.dsh/context-compactor/shadow
     autoTrimEnabled: true             # 可选，默认 true
-    autoTrimThreshold: 0.69           # 可选，默认 0.69
+    autoTrimThreshold: 0.70           # 可选，默认 0.70
 ```
 
-`autoTrimThreshold` 是压力比例（prompt 侧 `contextPressure().pressureTokens` / 上下文窗口，和 DSH 自己的压力表同源；**不是** surface 消息量）。到线后从 `#2` 开始找第一个配对平衡、累计释放 ≥ 10% 的终点裁掉；同一会话两次自动裁剪至少隔 5 分钟。
+`autoTrimThreshold` 是压力比例（prompt 侧 `contextPressure().pressureTokens` / 上下文窗口，和 DSH 自己的压力表同源；**不是** surface 消息量）。到线后从 `#2` 开始找第一个配对平衡、累计释放 ≥ 13% 的终点裁掉（约窗口的 10 个百分点）；同一会话两次自动裁剪至少隔 5 分钟。
 
 ## 原理
 
