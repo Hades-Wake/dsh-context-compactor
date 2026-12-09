@@ -64,7 +64,7 @@
 
 ## 自动触发
 
-插件监听 `session/event` 的 `turn/end`（用 `setImmediate` 推迟到当前事件发布结束，避免 `session.append` 重入），按当前 surface 估算量和模型窗口算压力。超过 `autoTrimThreshold`（默认 0.69）时：
+插件监听 `session/event` 的 `turn/end`（用 `setImmediate` 推迟到当前事件发布结束，避免 `session.append` 重入），按压力（`ctx.tokenMeter.contextPressure(session).pressureTokens` ÷ 模型窗口，与 DSH 自己的压力表同源）触发。超过 `autoTrimThreshold`（默认 0.69）时：
 
 - 从 `#2` 开始，往后找第一个工具调用配对平衡的终点，按最旧优先裁到释放至少 10%；
 - 替身消息的 intent 写「自动：压力 X%」；
@@ -79,6 +79,17 @@
     autoTrimThreshold: 0.69   # 0–1，默认 0.69
     autoTrimEnabled: true     # false 关闭自动触发
 ```
+
+## 两个 token 量别混（0.1.1 的修正）
+
+`token-meter` 有两个数，长得像，差一倍：
+
+- `measure(session).totalTokens`：surface 上消息的 token 之和，**不含** system prompt 和工具定义。我这边实测 42 万。
+- `contextPressure(session).pressureTokens`：prompt 侧真实发给模型的量，DSH 压力表和官方自动压缩都用它。同一时刻实测 77.8 万。
+
+0.1.1 之前拿前者当分子，比例永远到不了 0.69，自动裁剪一次都没触发过——看着装好了，其实在空转。现在用 `pressureTokens`，只有新会话还没采样到 usage 时才退回 surface 量（宁可不裁，也不误裁）。
+
+还有一条：请求校验是 `messages + max_tokens ≤ contextWindow`，所以真正的输入上限是**窗口减去最大输出**（1048576 − 256000 = 792576，约 75.6%）。压力表上 74% 看着宽裕，其实已经贴着红线了。0.69 的阈值对应 727040，留了 6.5 万缓冲。
 
 ## 边界与限制
 
