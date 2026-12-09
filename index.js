@@ -662,7 +662,7 @@ function makeTool(def) {
 }
 
 /**
- * 裁剪一段 surface：先写 shadow，再替换 surface，最后 flush 并重新测量。
+ * 裁剪一段 surface：先写 shadow，再替換 surface，最后 flush 并重新测量。
  * 手动工具和自动触发共用这一条路径。
  */
 async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts = {}) {
@@ -1019,14 +1019,21 @@ export function autoTrimSettings(config) {
 
 /** 当前 surface 估算量 / 模型窗口。读不到窗口就返回 null，不猜。 */
 function sessionPressure(ctx, session) {
-  const measurement = ctx.tokenMeter.measure(session);
-  const totalTokens = measurement.totalTokens;
-  let contextWindow;
+  // 分子必须用 pressureTokens（prompt 侧实际发给模型的量，含 system prompt 与工具定义），
+  // 不能用 measure().totalTokens —— 那是 surface 消息的量，实测只有它的一半，
+  // 拿它比阈值会让自动裁剪永远不触发（2026-12-09 查到的坑）。
+  let pressure = null;
   try {
-    contextWindow = ctx.tokenMeter.contextPressure(session)?.contextWindow;
+    pressure = ctx.tokenMeter.contextPressure(session) || null;
   } catch (error) {
     ctx.logger?.warn?.(`[context-compactor] contextPressure failed: ${error?.message ?? error}`);
   }
+  let totalTokens = pressure?.pressureTokens;
+  if (!Number.isFinite(totalTokens)) {
+    // 新会话还没采样到 usage 时 pressureTokens 缺失，退到 surface 量，宁可保守也不猜。
+    totalTokens = ctx.tokenMeter.measure(session).totalTokens;
+  }
+  let contextWindow = pressure?.contextWindow;
   if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
     try {
       contextWindow = session.requestContext?.()?.contextWindow;
@@ -1034,7 +1041,7 @@ function sessionPressure(ctx, session) {
       // 读不到窗口就放弃这一轮自动裁剪。
     }
   }
-  if (!Number.isFinite(contextWindow) || contextWindow <= 0) return null;
+  if (!Number.isFinite(totalTokens) || !Number.isFinite(contextWindow) || contextWindow <= 0) return null;
   return { totalTokens, contextWindow, ratio: totalTokens / contextWindow };
 }
 
@@ -1166,4 +1173,4 @@ export function apply(ctx, config = {}) {
   } catch {
     // 日志失败不影响工具注册。
   }
-          }
+}

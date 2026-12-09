@@ -1,6 +1,6 @@
 {
   "name": "dsh-context-compactor",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Manual context compaction tools for DeepSeek Harness: inspect the surface, trim a chosen range, keep the original in a shadow archive.",
   "type": "module",
   "main": "index.js",
@@ -22,10 +22,14 @@
     "cordis.patch.yml",
     "locale",
     "docs",
+    "test",
     "icon.svg",
     "README.md",
     "LICENSE"
   ],
+  "scripts": {
+    "test": "node --test test/core.test.mjs"
+  },
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
