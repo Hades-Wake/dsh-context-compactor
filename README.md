@@ -53,11 +53,13 @@ dsh plugin --profile <profile> add <解压出来的目录>
 
 6. **`context_shadow` 的 `session` 参数**：0.1.2 及以前直接进 `path.join`，传 `../` 能穿出 shadow 目录。0.1.3 加了白名单和绝对路径校验。
 
-7. **没发 npm，也没有 tag / release**，`github:` 装的是 HEAD，随时会变。要固定就 pin 到 commit sha（`0.1.4` 对应 `2ea3ffb358c1c8c4189caaa055943625d3068ee1`）：
+7. **没发 npm**，`github:` 不写 ref 装的是 HEAD，随时会变。要固定就按 tag 装（现在有 tag 了）：
 
 ```sh
-dsh plugin --profile <profile> add github:Hades-Wake/dsh-context-compactor#2ea3ffb358c1c8c4189caaa055943625d3068ee1
+dsh plugin --profile <profile> add github:Hades-Wake/dsh-context-compactor#v0.1.4
 ```
+
+回退也是同一个写法，换个 tag 号就行。要更细的粒度也可以 pin commit，`0.1.4` 对应 `bf306b5d3f11b08e60524a55683e4ebefded323a`；最新 sha 去 commits 页或 API 拿。
 
 最新 sha 去 commits 页拿：`https://github.com/Hades-Wake/dsh-context-compactor/commits/main`。用版本号（`0.1.3`）装不了、也回退不了，只能记 sha。
 
