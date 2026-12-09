@@ -59,25 +59,29 @@
 
 - 幂等：同一棵树对象被处理过就不再处理；行里已经是 `auto: false` 就跳过。
 - 每次真正改写追加一条回执到 `<DSH_HOME>/context-compactor/rewrite.jsonl`，记时间、来源入口、顶层行 id、匹配行数、改动字段和原值。
-- 加载顺序由 `contextCompactorGate` 服务保证：插件的 `cordis.patch.yml` 给 `preset-standard` / `preset-ptc` / `preset-minimal` / `preset-cordis` 四行加了 `inject: [contextCompactorGate]`，preset 会等 gate 出现后才解析自己的配置。`ctx.provide` 和 `ctx.reflect.provide` 都尝试，失败只 warn，钩子仍靠 `internal/config` 生效（只是不保证先后）。
+- 加载顺序由 `contextCompactorGate` 服务保证：插件的 `cordis.patch.yml` 给 `preset-standard` / `preset-ptc` / `preset-minimal` / `preset-cordis` 四行加了 `inject: [contextCompactorGate]`，preset 会等 gate 出现后才解析自己的配置。`ctx.provide` / `ctx.reflect.provide` / `ctx.root.provide` 依次尝试，失败按 50/250/1000ms 重试；仍失败才置 `state.gate = false` 并 warn，钩子仍靠 `internal/config` 生效（只是不保证先后）。
+- **`inject` 只能写数组**。0.1.5 曾试图用 `inject: { optional: [...] }` 做软依赖，实测不行：宿主 `@deepseek-ai/cordis` 的 `Inject.resolve`（lib/index.js:1563）里，数组的每一项是必等依赖，对象的每个 key 是**服务名**、value 是 intercept 配置，没有 `required/optional` 这种写法。写成对象会去等一个叫 `optional` 的服务，四个 preset 永远 pending，profile 起不来。已改回数组。
 - 卸载插件后钩子消失，配置树回到原样，官方引擎的 `auto` 恢复默认。
 
 ## 自动触发
 
 插件监听 `session/event` 的 `turn/end`（用 `setImmediate` 推迟到当前事件发布结束，避免 `session.append` 重入），按压力（`ctx.tokenMeter.contextPressure(session).pressureTokens` ÷ 模型窗口，与 DSH 自己的压力表同源）触发。超过 `autoTrimThreshold`（默认 0.70）时：
 
-- 从 `#2` 开始，往后找第一个工具调用配对平衡的终点，按最旧优先裁到释放至少 13%（约为窗口的 10 个百分点）；
-- 替身消息的 intent 写「自动：压力 X%」；
+- 从 `#2`（或 `autoTrimKeepHead` 之后）开始，往后找工具调用配对平衡的断点，裁到「累计释放 ≥ 当前压力 − 窗口 × `autoTrimTargetRatio`（默认 0.55）」为止；配不出这么多就裁到最后一个安全断点，并在状态里记「未达目标」。单次释放不超过总量的 `autoTrimReleaseRatio`（默认 0.40，0.1.6 起从「固定比例」改成「上限」）；
+- 替身消息的 intent 写「自动：压力 X%」，正文带一段规则摘要；
 - 同一会话两次自动裁剪至少隔 5 分钟（内存冷却，重启清零）；
-- 找不到安全范围、压力读不到、或裁剪失败时只记日志，不动会话。
+- 找不到安全断点、压力读不到、或裁剪失败时只记日志，不动会话（`context_inspect` 末行能看到上次结论）。
 
 配置项（profile patch 里改）：
 
 ```yaml
 - id: context-compactor
   config:
-    autoTrimThreshold: 0.70   # 0–1，默认 0.70
-    autoTrimEnabled: true     # false 关闭自动触发
+    autoTrimThreshold: 0.70       # 0–1，默认 0.70，触发线
+    autoTrimTargetRatio: 0.55     # 0–1，默认 0.55，裁到这条线；必须低于阈值
+    autoTrimReleaseRatio: 0.40    # 0–1，默认 0.40，单次释放上限
+    autoTrimKeepHead: 0           # 默认 0，原样保留开头 N 条
+    autoTrimEnabled: true         # false 关闭自动触发
 ```
 
 ## 两个 token 量别混（0.1.1 的修正）

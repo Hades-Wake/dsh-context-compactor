@@ -45,11 +45,11 @@ dsh plugin --profile <profile> add <解压出来的目录>
 
 2. **改的是宿主私有接口**。`internal/config` 全局钩子、往四个预设行插 `inject`，都不是稳定 API。DSH 升级后可能失效，而失效的表现正好是第 1 条。
 
-3. **释放量和阈值不是一个口径**。阈值用 `pressureTokens / 窗口`，释放目标用 surface 的 `totalTokens × 13%`。2026-12-09 实测这两个数基本相等（299,271 vs 298,844），所以 13% 大致就是窗口的 13%；但 DSH 若改了 token 计量方式，这个关系要重新量。
+3. **阈值和目标都按「窗口」算，但依赖 DSH 的计量**。0.1.6 起不再按 surface 的固定比例释放：过线后要释放的量 = 当前压力 − 目标压力（窗口 × `autoTrimTargetRatio`，默认 0.55），并受 `autoTrimReleaseRatio`（单次释放上限，默认 0.40）约束。压力来自 `pressureTokens / 窗口`，与 DSH 压力表同源；DSH 若改了 token 计量方式，这个关系要重新量。
 
-4. **存档是明文、没有保留期、没有上限**。`<DSH_HOME>/context-compactor/shadow/<sessionId>/` 下是完整原文，包含工具输出里的文件内容、日志，可能包含密钥。目前没有自动清理，也没有删除命令，自己看着删。
+4. **存档是明文**。`<DSH_HOME>/context-compactor/shadow/<sessionId>/` 下是完整原文，包含工具输出里的文件内容、日志，可能包含密钥。0.1.5 起有保留策略和 `context_shadow { action: "clean" }`，但**默认会自动删**（见第 8 条）；明文本身没有加密。
 
-5. **从 `#2` 开始裁，不给摘要**。`#2` 往往就是最初那条需求。0.1.3 起替身消息会带上开头一条用户消息的片段，但不会生成真正的摘要——长任务被裁过之后，模型可能忘记原始目标。
+5. **裁剪带的是规则摘要，不是模型摘要**。0.1.5 起替身消息会带一段规则生成的摘要（任务目标 / 被裁的用户诉求 / 工具分布 / 涉及文件 / 未完成标记），0.1.6 起可以用 `autoTrimKeepHead` 把开头几条原样留住。但规则摘要不等于理解：长任务被裁多次之后，早期细节该丢还是会丢。
 
 6. **`context_shadow` 的 `session` 参数**：0.1.2 及以前直接进 `path.join`，传 `../` 能穿出 shadow 目录。0.1.3 加了白名单和绝对路径校验。
 
@@ -61,6 +61,12 @@ dsh plugin --profile <profile> add github:Hades-Wake/dsh-context-compactor#v0.1.
 
 回退也是同一个写法，换个 tag 号就行。要更细的粒度也可以 pin commit（`#<sha>`），具体 sha 去 commits 页或 `api.github.com/repos/Hades-Wake/dsh-context-compactor/commits/main` 拿。
 
+8. **存档默认会自动清理**。这是唯一一个默认会删数据的行为：每个会话保留最近 20 份、超过 30 天的删掉、全局超过 256MB 时从最旧的会话开始删。删的是 `shadow/` 下的 `.json` + `.md`，删完只能去别处的原始日志里找。不想让它动，就把三项都设 0：
+
+```yaml
+retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
+```
+
 **最稳的用法**：`autoTrimEnabled: false` 关掉自动触发，只把它当「看清上下文 + 手动裁一段 + 原文可查」的工具；确认手动路径稳定了，再考虑开自动。
 
 ## 工具
@@ -69,7 +75,7 @@ dsh plugin --profile <profile> add github:Hades-Wake/dsh-context-compactor#v0.1.
 
 只读。列出当前会话最近 N 轮的上下文清单：序号、事件 seq、轮次、角色、类型、每条 token、累积 token、一句话预览。
 
-第 1 条系统提示会被标出来，它不能裁剪。
+第 1 条系统提示会被标出来，它不能裁剪。最后两行是自动裁剪状态（上次成没成、压力从多少降到多少）和存档统计（当前会话几份、共多大、策略上限多少）。
 
 ### `context_trim`
 
@@ -98,6 +104,7 @@ dsh plugin --profile <profile> add github:Hades-Wake/dsh-context-compactor#v0.1.
 - `action: "search"`：按关键词搜存档原文、`intent`、`reason`
 - `action: "find_seq"`：按事件 seq 找它在哪个存档
 - `action: "restore"`：把原文作为一条 user 消息放回上下文末尾（要 `confirm: true`，会花 token）
+- `action: "clean"`：按保留策略删旧存档。默认空跑只报告，传 `confirm: true` 才真删；可以临时覆盖策略（`keep` / `older_than_days` / `max_bytes`），`all: true` 删光当前会话
 
 ## 配置
 
@@ -107,10 +114,20 @@ dsh plugin --profile <profile> add github:Hades-Wake/dsh-context-compactor#v0.1.
   config:
     shadowDir: D:\path\to\shadow      # 可选，默认 ~/.dsh/context-compactor/shadow
     autoTrimEnabled: true             # 可选，默认 true
-    autoTrimThreshold: 0.70           # 可选，默认 0.70
+    autoTrimThreshold: 0.70           # 可选，默认 0.70，触发线
+    autoTrimTargetRatio: 0.55         # 可选，默认 0.55，一次裁到这条线
+    autoTrimReleaseRatio: 0.40        # 可选，默认 0.40，单次释放上限（老版本是固定释放比例）
+    autoTrimKeepHead: 0               # 可选，默认 0，原样保留开头 N 条
+    digest: true                      # 可选，默认 true，替身消息带规则摘要
+    retention:                        # 可选，存档保留策略，0 = 该项不限
+      maxPerSession: 20
+      maxAgeDays: 30
+      maxTotalBytes: 268435456
 ```
 
-`autoTrimThreshold` 是压力比例（prompt 侧 `contextPressure().pressureTokens` / 上下文窗口，和 DSH 自己的压力表同源；**不是** surface 消息量）。到线后从 `#2` 开始找第一个配对平衡、累计释放 ≥ 13% 的终点裁掉（约窗口的 10 个百分点）；同一会话两次自动裁剪至少隔 5 分钟。
+`autoTrimThreshold` 是压力比例（prompt 侧 `contextPressure().pressureTokens` / 上下文窗口，和 DSH 自己的压力表同源；**不是** surface 消息量）。到线后从 `#2`（或 `autoTrimKeepHead` 之后）开始，找第一个配对平衡、累计释放 ≥「当前压力 − 窗口 × `autoTrimTargetRatio`」的断点裁掉；配不出这么多就裁到最后一个安全断点，并在 `context_inspect` 里记「未达目标」。单次释放不超过总量的 `autoTrimReleaseRatio`。同一会话两次自动裁剪至少隔 5 分钟。
+
+> 从 0.1.5 及更早升上来要注意：`autoTrimReleaseRatio` 的含义变了，从「固定释放比例」变成「单次上限」。老配置里如果写着 `0.13`，现在会被当成 13% 的上限——比需要释放的量还小，于是每次都记「未达目标（上限截断）」。删掉这一行（走默认 0.40）或改成 `0.4`。
 
 ## 原理
 

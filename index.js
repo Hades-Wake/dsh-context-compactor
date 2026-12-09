@@ -1919,7 +1919,7 @@ export function apply(ctx, config = {}) {
   const tools = buildTools(ctx, root, { retention, digest: autoTrim.digest });
   for (const tool of tools) ctx.tools.register(tool);
   try {
-    ctx.logger?.info?.(`context-compactor: 已注册 ${tools.map((tool) => tool.name).join(', ')}；shadow 目录 ${root}；自动裁剪 ${autoTrim.enabled ? `阈值 ${(autoTrim.threshold * 100).toFixed(1)}%` : '关闭'}；保留 ${retention.maxPerSession > 0 ? `每会话 ${retention.maxPerSession} 份` : '份数不限'} / ${retention.maxAgeDays > 0 ? `${retention.maxAgeDays} 天` : '天数不限'} / ${retention.maxTotalBytes > 0 ? `${Math.round(retention.maxTotalBytes / 1024 / 1024)}MB` : '总量不限'}`);
+    ctx.logger?.info?.(`context-compactor: 已注册 ${tools.map((tool) => tool.name).join(', ')}；shadow 目录 ${root}；自动裁剪 ${autoTrim.enabled ? `阈值 ${(autoTrim.threshold * 100).toFixed(1)}% → 目标 ${(autoTrim.target * 100).toFixed(1)}%（单次上限 ${(autoTrim.releaseCap * 100).toFixed(1)}%）` : '关闭'}；保留 ${retention.maxPerSession > 0 ? `每会话 ${retention.maxPerSession} 份` : '份数不限'} / ${retention.maxAgeDays > 0 ? `${retention.maxAgeDays} 天` : '天数不限'} / ${retention.maxTotalBytes > 0 ? `${Math.round(retention.maxTotalBytes / 1024 / 1024)}MB` : '总量不限'}`);
   } catch {
     // 日志失败不影响工具注册。
   }

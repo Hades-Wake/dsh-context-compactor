@@ -140,3 +140,49 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 2. 第一次跑建议把 retention 放宽一档（比如 `maxPerSession: 50`），观察 `context_inspect` 里「自动裁剪」那行和 trim 报告里的「清理」行，确认删除行为符合预期再收紧。
 3. README「它接管了什么」建议补第 8 条：**默认会按保留策略删旧存档**，并给出关掉的方法。
 4. 版本已改到 `0.1.5`，推之前记得 tag；`v0.1.4` 保持不动，回滚就是从 tag 取回 `index.js`。
+
+---
+
+# 0.1.6
+
+## 7. 释放量改成按目标压力（不再固定 13%）
+
+**问题**：旧口径是「过线就释放总量 13%」。压力刚过 70% 时裁 13% 白丢内容；内容稠密时 13% 又不够，5 分钟冷却一过接着裁，连着裁。
+
+**改法**
+
+- 新增 `autoTrimTargetRatio`（默认 `0.55`）。要释放的量 = `pressureTokens − contextWindow × target`。
+- `planAutoTrim` 支持 `opts.targetTokens`：找第一个「配对平衡、且累计释放 ≥ 目标」的断点；`opts.maxReleaseRatio` 作为硬上限把目标截住（`clipped = true`）；真的凑不出来时（`opts.allowPartial`）裁到最后一个安全断点并返回 `reached = false`。
+- `autoTrimReleaseRatio` 语义从「固定释放比例」改为「单次释放上限」，默认 `0.40`。
+- `maybeAutoTrim` 把结果写进状态：`裁掉 N 条，约 X tokens，压力 71.3% → 54.9%`；没达标时加「（未达目标：安全断点只够释放 X，目标 Y）」；被上限截断时加「（被单次上限 40% 截断）」。
+- 兼容：`maybeAutoTrim` 的 `settings` 里没有 `target` 时仍走旧的固定比例口径（老调用点、手搓 settings 不受影响）；`planAutoTrim(inventory, ratio)` 不带 `opts` 时返回值仍是 `{ startIdx, endIdx }` 两个键。
+
+**影响**：默认行为变了——同样过 70% 的会话，现在会一次压到 55% 附近，单次可能比过去裁得多；但不会再出现「刚裁完就又过线」。`autoTrimReleaseRatio` 若在老配置里写死 `0.13`，现在会被当成 13% 的上限（比目标还小）→ 每次记未达目标，删掉该行或改 `0.4`。
+
+**验证**：`松` / `稠密` / `不够` 三个场景 + 上限截断 + 旧返回值形状 + 配置解析，共 6 条；端到端一条（800/1000 → 裁 3 条 → 压力 80.0% → 60.0%）。
+
+## 8. `context_inspect` 补存档统计
+
+`context_inspect` 末尾新增一行：`存档：当前会话 N 份 · 共 X MB · 策略上限 每会话 20 份 / 30 天 / 全局 256.0 MB`。份数和大小走索引，不解析存档正文。
+
+**影响**：纯增量；读不到存档目录时这一行不出现，清单其余部分不受影响。
+
+## 9. `inject` 回退成数组形态（实测修正）
+
+0.1.5 用 `inject: { optional: [contextCompactorGate] }` 想做软依赖，**是错的**：宿主 `@deepseek-ai/cordis` 的 `Inject.resolve`（lib/index.js:1563）里数组是必等依赖、对象是「服务名 → intercept 配置」，没有 `required/optional` 这种写法。写成对象会去等一个叫 `optional` 的服务，四个 preset 永远 pending。
+
+已改回 `inject: [contextCompactorGate]`。降级能力保留在插件内部：`provideGateService` 依次试 `ctx.provide` / `ctx.reflect.provide` / `ctx.root.provide`，按 50/250/1000ms 重试，仍失败才置 `state.gate = false` 并 warn。
+
+## 10. 文档
+
+- README：新增第 8 条「存档默认会自动清理」（20 份 / 30 天 / 256MB，附关掉的方法）；第 3、4、5 条按现状重写；配置段补 `autoTrimTargetRatio` / `autoTrimReleaseRatio` 新语义 / `autoTrimKeepHead` / `digest` / `retention`。
+- `docs/DETAIL.md`：自动触发一节改成目标口径，补 `inject` 只能用数组的实测结论。
+- `REPORT.md` 是第三轮的历史验收记录，不动。
+
+## 测试
+
+`core.test.mjs` 的 19 条断言一条没改；`eng-debt.test.mjs` 14 条不变；新增 `target-pressure.test.mjs` 8 条（三种压力形态、上限截断、旧返回值、配置解析、端到端与 inspect 存档行）。
+
+```
+node --test test/core.test.mjs test/eng-debt.test.mjs test/target-pressure.test.mjs   # 41 pass
+```

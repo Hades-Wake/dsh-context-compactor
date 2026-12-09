@@ -27,7 +27,7 @@
     "context"
   ],
   "scripts": {
-    "test": "node --test test/core.test.mjs test/eng-debt.test.mjs"
+    "test": "node --test test/core.test.mjs test/eng-debt.test.mjs test/target-pressure.test.mjs"
   },
   "dsh": {
     "bundle": {

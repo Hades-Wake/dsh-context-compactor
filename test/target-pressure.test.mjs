@@ -1,0 +1,205 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { apply, autoTrimSettings, maybeAutoTrim, planAutoTrim } from '../index.js';
+
+/**
+ * 2026-12-09 第二批：自动裁剪从「固定释放 13%」改成「压到目标线」。
+ *   松（刚过线）→ 只裁一点点
+ *   稠密（每条都很大）→ 裁到凑够就行，不会一条条磨
+ *   不够（安全断点凑不出目标）→ 裁到底并标 reached = false
+ * 另外覆盖 context_inspect 末尾的存档统计行。
+ */
+
+/** 第 1 条当系统提示，不参与裁剪；counts 是后面每条的 tokens。 */
+function mkInventory(totalTokens, counts, { tailUnbalanced = false } = {}) {
+  const items = [{ index: 1, tokens: 0, endBalanced: true }];
+  counts.forEach((tokens, i) => {
+    items.push({
+      index: i + 2,
+      tokens,
+      endBalanced: !(tailUnbalanced && i === counts.length - 1),
+      startBalanced: true,
+    });
+  });
+  return { totalTokens, items };
+}
+
+// ---------------------------------------------------------------------------
+// 三种压力形态
+// ---------------------------------------------------------------------------
+
+test('松：刚过 70%，只裁到目标线就停，不多丢', () => {
+  // 720 / 1000 = 72%，目标 55% → 要释放 170
+  const inventory = mkInventory(720, [80, 90, 100, 100, 100, 100, 150]);
+  const plan = planAutoTrim(inventory, 0, {
+    targetTokens: 720 - 550,
+    maxReleaseRatio: 0.4,
+    allowPartial: true,
+  });
+  assert.equal(plan.startIdx, 1);
+  assert.equal(plan.endIdx, 2, '第一个能凑够 170 的平衡断点');
+  assert.equal(plan.released, 170);
+  assert.equal(plan.target, 170);
+  assert.equal(plan.reached, true);
+  assert.equal(plan.clipped, false);
+  assert.ok(plan.endIdx < inventory.items.length - 2, '没有一路裁到底');
+});
+
+test('稠密：条目大，凑够目标就用更少的条数', () => {
+  // 950 / 1000 = 95%，目标 55% → 要释放 400
+  const inventory = mkInventory(950, [300, 300, 300, 50]);
+  const plan = planAutoTrim(inventory, 0, {
+    targetTokens: 950 - 550,
+    maxReleaseRatio: 0.6,
+    allowPartial: true,
+  });
+  assert.equal(plan.target, 400);
+  assert.equal(plan.endIdx, 2, '两条 300 就够，不必再往后吃');
+  assert.equal(plan.released, 600);
+  assert.ok(plan.released >= plan.target);
+  assert.equal(plan.reached, true);
+});
+
+test('不够：安全断点凑不出目标，裁到底并标未达目标', () => {
+  // 尾部那条不能裁，剩下的平衡条目只有 50 + 60 = 110 < 170
+  const inventory = mkInventory(720, [50, 60, 610], { tailUnbalanced: true });
+  const plan = planAutoTrim(inventory, 0, {
+    targetTokens: 170,
+    maxReleaseRatio: 0.4,
+    allowPartial: true,
+  });
+  assert.equal(plan.startIdx, 1);
+  assert.equal(plan.endIdx, 2, '最后一个平衡断点');
+  assert.equal(plan.released, 110);
+  assert.equal(plan.target, 170);
+  assert.equal(plan.reached, false);
+});
+
+test('超过单次上限时按上限截断并标记', () => {
+  const inventory = mkInventory(720, [80, 90, 100, 100, 100, 100, 150]);
+  const plan = planAutoTrim(inventory, 0, {
+    targetTokens: 170,
+    maxReleaseRatio: 0.1, // 上限 72 tokens
+    allowPartial: true,
+  });
+  assert.equal(plan.target, 72);
+  assert.equal(plan.clipped, true);
+  assert.equal(plan.endIdx, 1, '80 tokens 那条就够了');
+});
+
+test('旧口径调用点仍然只拿到 startIdx/endIdx 两个键', () => {
+  const inventory = mkInventory(1000, [500, 100, 100, 200]);
+  assert.deepEqual(planAutoTrim(inventory, 0.1), { startIdx: 1, endIdx: 1 });
+});
+
+// ---------------------------------------------------------------------------
+// 配置
+// ---------------------------------------------------------------------------
+
+test('autoTrimSettings 给出目标与上限的默认值', () => {
+  const defaults = autoTrimSettings({});
+  assert.equal(defaults.threshold, 0.7);
+  assert.equal(defaults.target, 0.55);
+  assert.equal(defaults.releaseCap, 0.4);
+
+  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0.6 }).target, 0.6);
+  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0.9 }).target, 0.55, '目标不许高于或等于触发线');
+  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0 }).target, 0.55);
+
+  assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 0.2 }).releaseCap, 0.2);
+  assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 0 }).releaseCap, 0.4, '0 当非法，回退默认');
+  assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 3 }).releaseCap, 0.4);
+});
+
+// ---------------------------------------------------------------------------
+// 端到端：maybeAutoTrim + context_inspect 的存档统计行
+// ---------------------------------------------------------------------------
+
+class TinySession {
+  constructor(id) {
+    this.id = id;
+    this.events = [];
+    this.surface = { nodes: [] };
+  }
+
+  append(type, data, opts = {}) {
+    const event = { type, seq: this.events.length, data };
+    if (opts.surfaceOp !== undefined) event.surfaceOp = opts.surfaceOp;
+    this.events.push(event);
+    if (opts.surfaceOp === 'append') {
+      this.surface.nodes.push(event.seq);
+    } else if (opts.surfaceOp && typeof opts.surfaceOp === 'object' && opts.surfaceOp.op === 'replace') {
+      const { startSeq, endSeq } = opts.surfaceOp;
+      this.surface.nodes = this.surface.nodes.filter((seq) => seq < startSeq || seq > endSeq);
+      this.surface.nodes.push(event.seq);
+    }
+    return event;
+  }
+
+  eventAt(seq) {
+    return this.events[seq];
+  }
+
+  get log() {
+    return this.events;
+  }
+}
+
+function buildSession(extraTurns = 6) {
+  const session = new TinySession(`target-${Math.random().toString(36).slice(2, 8)}`);
+  session.append('system/message', {
+    message: { id: 'sys', role: 'system', content: [{ type: 'text', text: 'system prompt' }], source: { kind: 'system-prompt' } },
+  }, { surfaceOp: 'append' });
+  session.append('turn/start', { turn: 1 });
+  session.append('user/message', { message: { id: 'u0', role: 'user', content: [{ type: 'text', text: '最初的需求' }] } }, { surfaceOp: 'append' });
+  for (let i = 1; i <= extraTurns; i += 1) {
+    session.append('user/message', { message: { id: `u${i}`, role: 'user', content: [{ type: 'text', text: `第 ${i} 问` }] } }, { surfaceOp: 'append' });
+  }
+  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  return session;
+}
+
+function makeHarness(root, { tokensPerNode = 100, contextWindow = 1000 } = {}) {
+  const registered = new Map();
+  const ctx = {
+    tools: { register(tool) { registered.set(tool.name, tool); return () => {}; } },
+    tokenMeter: {
+      measure(session) {
+        const nodes = session.surface.nodes.map((seq) => ({ seq, tokens: tokensPerNode }));
+        return { nodes, totalTokens: nodes.length * tokensPerNode };
+      },
+      contextPressure(session) {
+        return { contextWindow, pressureTokens: session.surface.nodes.length * tokensPerNode };
+      },
+    },
+    sessions: { async flush() { return true; } },
+    logger: { info() {}, warn() {} },
+  };
+  apply(ctx, { shadowDir: root });
+  return { ctx, registered };
+}
+
+test('端到端：按目标线裁剪，并把存档统计写进 context_inspect', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-compactor-target-'));
+  t.after(() => {
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 清理失败不掩盖测试 */ }
+  });
+
+  const { ctx, registered } = makeHarness(root);
+  const session = buildSession();
+  // 8 条 surface × 100 = 800 / 1000 = 80%
+  const settings = autoTrimSettings({});
+  const result = await maybeAutoTrim(ctx, root, session, settings, new Map());
+
+  assert.ok(result, '应该动手了');
+  assert.equal(result.count, 3, '800 → 目标 550，要释放 250，三条 100 够用');
+  assert.ok(result.afterTokens / 1000 < 0.7, '裁完回到触发线以下');
+
+  const inspect = await registered.get('context_inspect').execute({}, { agent: { session } });
+  const report = inspect.report;
+  assert.match(report, /压力 80\.0% → /);
+  assert.match(report, /存档：当前会话 1 份 · 共 .+ · 策略上限 每会话 20 份 \/ 30 天 \/ 全局 256\.0 MB/);
+});
