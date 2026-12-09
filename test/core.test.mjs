@@ -509,6 +509,45 @@ test('一个坏 JSON 不会让 listShadow 全线报错', (t) => {
   assert.equal(entries[0].cutId, 'cut-1');
 });
 
+test('planAutoTrim 按目标 token 数停：松、稠密、凑不够三种情况', () => {
+  // 10 条可控大小的条目，每条都能平衡停。
+  const make = (sizes) => ({
+    totalTokens: sizes.reduce((a, b) => a + b, 0) + 100,
+    items: [{ index: 1, tokens: 100, startBalanced: true, endBalanced: true }].concat(
+      sizes.map((tokens, i) => ({ index: i + 2, tokens, startBalanced: true, endBalanced: true })),
+    ),
+  });
+
+  // 1) 松：只需要一点点，裁一两条就够
+  const loose = make([100, 100, 100, 100, 100, 100, 100, 100, 100]);
+  const p1 = planAutoTrim(loose, 0, { targetTokens: 250, maxReleaseRatio: 0.4, allowPartial: true });
+  assert.ok(p1, '应当找到断点');
+  assert.equal(p1.reached, true, '松的情况应当达到目标');
+  assert.ok(p1.released >= 250, `释放量要够 ${p1.released}`);
+  assert.ok(p1.endIdx <= 3, `不该多裁，实际停在 ${p1.endIdx}`);
+
+  // 2) 稠密：目标大，要裁掉一大半
+  const dense = make([500, 500, 500, 500, 500, 500, 500, 500, 500]);
+  const p2 = planAutoTrim(dense, 0, { targetTokens: 2000, maxReleaseRatio: 1, allowPartial: true });
+  assert.ok(p2, '应当找到断点');
+  assert.equal(p2.reached, true);
+  assert.ok(p2.released >= 2000, `释放量要够 ${p2.released}`);
+
+  // 3) 单次上限生效：要 5000，但上限 40%，只能按上限裁
+  const capped = planAutoTrim(dense, 0, { targetTokens: 5000, maxReleaseRatio: 0.4, allowPartial: true });
+  assert.ok(capped);
+  assert.equal(capped.clipped, true, '请求量超过单次上限时应当标记 clipped');
+  assert.equal(capped.target, Math.round(capped.target), '目标应当是有限值');
+  assert.ok(capped.target <= dense.totalTokens * 0.4 + 1, '目标不超过上限');
+
+  // 4) 凑不够：所有条目加起来都不到目标，裁到底并标 reached=false
+  const tiny = make([10, 10, 10]);
+  const p4 = planAutoTrim(tiny, 0, { targetTokens: 99999, maxReleaseRatio: 1, allowPartial: true });
+  assert.ok(p4, '凑不够也要给出裁到底的方案');
+  assert.equal(p4.reached, false, '凑不够应当标 reached=false');
+  assert.equal(p4.endIdx, tiny.items.length - 2, '应当裁到最后一个能停的位置');
+});
+
 test('resolveSessionDir 挡住路径穿越和非法 id', () => {
   const root = path.join(os.tmpdir(), 'shadow-root');
   assert.match(resolveSessionDir(root, 'session-abc-123'), /session-abc-123$/);

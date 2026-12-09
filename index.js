@@ -37,8 +37,16 @@ const OFFICIAL_ENGINE = '@deepseek-ai/dsh-compaction-basic';
 /** 加载顺序屏障：preset 行 `inject` 等待这个服务出现。 */
 const GATE_SERVICE = 'contextCompactorGate';
 
-/** 自动裁剪：默认阈值、每次至少释放的比例、同一会话冷却。 */
+/**
+ * 自动裁剪：触发线、目标线、单次释放上限、同一会话冷却。
+ * 2026-12-09 改口径：原来按「固定释放 13%」裁，压力刚过线时白丢内容、内容稠密时又不够；
+ * 现在按「压到目标线」裁——要释放的量 = 当前压力 − 目标压力（窗口 × target）。
+ */
 const AUTO_THRESHOLD_DEFAULT = 0.70;
+const AUTO_TARGET_DEFAULT = 0.55;
+/** 单次释放的硬上限（占总量的比例），防止一口气裁光。 */
+const AUTO_RELEASE_CAP_DEFAULT = 0.40;
+/** 旧口径：只有调用方没给 target 时才按这个固定比例释放（保持既有调用行为不变）。 */
 const AUTO_RELEASE_RATIO = 0.13;
 const AUTO_COOLDOWN_MS = 5 * 60 * 1000;
 
@@ -308,6 +316,21 @@ function formatInt(value) {
 function percent(part, whole) {
   if (!Number.isFinite(part) || !Number.isFinite(whole) || whole <= 0) return '未知';
   return `${((part / whole) * 100).toFixed(1)}%`;
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
+/** 保留策略的一行文字，0 读作「不限」。 */
+function retentionLimitText(policy) {
+  const per = policy.maxPerSession > 0 ? `每会话 ${policy.maxPerSession} 份` : '份数不限';
+  const age = policy.maxAgeDays > 0 ? `${policy.maxAgeDays} 天` : '天数不限';
+  const size = policy.maxTotalBytes > 0 ? `全局 ${formatBytes(policy.maxTotalBytes)}` : '总量不限';
+  return `${per} / ${age} / ${size}`;
 }
 
 function cutIdNow() {
@@ -1053,6 +1076,10 @@ function renderInventory(inventory, opts) {
   } else {
     lines.push('自动裁剪：本会话还没尝试过（压力到阈值才会动手）。');
   }
+  if (opts.shadowStat) {
+    const { count, bytes, retention: policy } = opts.shadowStat;
+    lines.push(`存档：当前会话 ${count} 份 · 共 ${formatBytes(bytes)} · 策略上限 ${retentionLimitText(policy)}`);
+  }
   return lines.join('\n');
 }
 
@@ -1336,9 +1363,21 @@ function buildTools(ctx, root, options = {}) {
       const lastTurns = args.last == null ? DEFAULT_LAST_TURNS : Number(args.last);
       if (!Number.isInteger(lastTurns) || lastTurns < 0) throw new Error('context_inspect: last 必须是非负整数。');
       const inventory = buildInventory(session, ctx.tokenMeter);
+      let shadowStat = null;
+      try {
+        const entries = listShadow(root, session.id);
+        shadowStat = {
+          count: entries.length,
+          bytes: entries.reduce((sum, entry) => sum + (entry.bytes || 0) + (entry.mdBytes || 0), 0),
+          retention,
+        };
+      } catch {
+        // 存档目录读不了不该让清单失败，只是不显示这一行。
+      }
       return renderInventory(inventory, {
         lastTurns,
         includeSystem: args.include_system === true,
+        shadowStat,
       });
     },
   });
@@ -1582,11 +1621,24 @@ function buildTools(ctx, root, options = {}) {
 export function autoTrimSettings(config) {
   const raw = Number(config?.autoTrimThreshold);
   const threshold = Number.isFinite(raw) && raw > 0 && raw < 1 ? raw : AUTO_THRESHOLD_DEFAULT;
+
+  // 目标线必须低于触发线，否则「过线」的那一刻就已经满足目标、没有可释放的量。
+  const rawTarget = Number(config?.autoTrimTargetRatio);
+  const target =
+    Number.isFinite(rawTarget) && rawTarget > 0 && rawTarget < threshold ? rawTarget : AUTO_TARGET_DEFAULT;
+
+  // autoTrimReleaseRatio 从「固定释放比例」改成「单次释放上限」。
+  // 老配置里若写死 0.13，现在会变成 13% 的上限——比目标所需还小，于是每次都记「未达目标（上限截断）」。
+  const rawCap = Number(config?.autoTrimReleaseRatio);
+  const releaseCap = Number.isFinite(rawCap) && rawCap > 0 && rawCap <= 1 ? rawCap : AUTO_RELEASE_CAP_DEFAULT;
+
   const rawKeep = Number(config?.autoTrimKeepHead);
   const keepHead = Number.isInteger(rawKeep) && rawKeep >= 0 ? rawKeep : 0;
   return {
     enabled: config?.autoTrimEnabled !== false,
     threshold,
+    target,
+    releaseCap,
     keepHead,
   };
 }
@@ -1622,10 +1674,16 @@ function sessionPressure(ctx, session) {
 }
 
 /**
- * 从 keepHead 之后开始，找第一个「工具调用配对平衡、且累计释放 >= releaseRatio」的终点。
- * keepHead = 想原样保留的开头条目数（默认 0，即从 #2 开始裁，行为与旧版一致）；
- * 起始点如果落在一次未闭合的工具调用中间，会往后挪到下一个平衡边界。
- * 不裁到最后一个节点；找不到就返回 null。
+ * 从 keepHead 之后开始，找第一个「工具调用配对平衡」的断点。
+ *
+ * 两种口径：
+ *   - 旧口径（传 releaseRatio）：累计释放 ≥ 总量 × releaseRatio 就停，返回 { startIdx, endIdx }。
+ *   - 目标口径（opts.targetTokens）：累计释放 ≥ targetTokens 就停，返回带 released / target / reached 的结论。
+ *     opts.maxReleaseRatio 是硬上限，target 会被它截住；真的凑不够时（opts.allowPartial）
+ *     裁到最后一个可裁的安全断点并标 reached = false，由调用方记「未达目标」。
+ *
+ * keepHead = 想原样保留的开头条目数（默认 0，即从 #2 开始裁）。
+ * 起点落在未闭合的工具调用中间时会往后挪到平衡边界。不裁到最后一个节点。
  */
 export function planAutoTrim(inventory, releaseRatio, opts = {}) {
   const items = inventory.items;
@@ -1633,15 +1691,41 @@ export function planAutoTrim(inventory, releaseRatio, opts = {}) {
   let start = Math.max(1, keepHead);
   while (start < items.length && items[start].startBalanced === false) start += 1;
   if (start > items.length - 2) return null;
-  const target = inventory.totalTokens * releaseRatio;
+
+  const total = Number.isFinite(inventory.totalTokens) ? inventory.totalTokens : 0;
+  const capRatio = Number.isFinite(opts.maxReleaseRatio) && opts.maxReleaseRatio > 0 ? opts.maxReleaseRatio : null;
+  const capTokens = capRatio === null ? Infinity : total * capRatio;
+  const wanted = Number.isFinite(opts.targetTokens) && opts.targetTokens > 0 ? opts.targetTokens : null;
+  const base = Number.isFinite(releaseRatio) && releaseRatio > 0 ? releaseRatio : 0;
+  const askTokens = wanted === null ? total * base : wanted;
+  const target = Math.min(askTokens, capTokens);
+  const clipped = askTokens > capTokens;
+  const rich = wanted !== null || opts.allowPartial === true;
+
   let accumulated = 0;
   for (let i = start; i < items.length - 1; i += 1) {
     accumulated += items[i].tokens;
     if (items[i].endBalanced && accumulated >= target) {
-      return { startIdx: start, endIdx: i };
+      // 旧口径且调用方没要细节时，保持原来的两个键，老调用点不受影响。
+      if (!rich) return { startIdx: start, endIdx: i };
+      return { startIdx: start, endIdx: i, released: accumulated, target, reached: true, clipped };
     }
   }
-  return null;
+
+  if (!opts.allowPartial) return null;
+
+  // 凑不够：裁到最后一个平衡断点，把「没到目标」这件事实带回去，而不是什么都不做。
+  let last = -1;
+  for (let i = items.length - 2; i >= start; i -= 1) {
+    if (items[i].endBalanced) {
+      last = i;
+      break;
+    }
+  }
+  if (last < 0) return null;
+  let released = 0;
+  for (let i = start; i <= last; i += 1) released += items[i].tokens;
+  return { startIdx: start, endIdx: last, released, target, reached: released >= target, clipped };
 }
 
 /**
@@ -1679,10 +1763,32 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   }
 
   const inventory = buildInventory(session, ctx.tokenMeter);
-  const plan = planAutoTrim(inventory, AUTO_RELEASE_RATIO, { keepHead: settings.keepHead });
+
+  // 目标口径：要释放的量 = 当前压力 − 目标压力（contextWindow × target）。
+  // 调用方没给 target（老调用点、手搓 settings）时退回旧的固定比例口径。
+  const targetRatio = Number.isFinite(settings.target) ? settings.target : null;
+  const capRatio = Number.isFinite(settings.releaseCap) ? settings.releaseCap : AUTO_RELEASE_CAP_DEFAULT;
+  const wantTokens =
+    targetRatio === null ? null : Math.max(0, pressure.totalTokens - targetRatio * pressure.contextWindow);
+
+  const plan =
+    wantTokens === null
+      ? planAutoTrim(inventory, AUTO_RELEASE_RATIO, {
+          keepHead: settings.keepHead,
+          maxReleaseRatio: capRatio,
+          allowPartial: true,
+        })
+      : planAutoTrim(inventory, 0, {
+          keepHead: settings.keepHead,
+          targetTokens: wantTokens,
+          maxReleaseRatio: capRatio,
+          allowPartial: true,
+        });
+
   if (plan === null) {
     const keepText = settings.keepHead > 0 ? `（要求保留开头 ${settings.keepHead} 条）` : '';
-    const reason = `超线但找不到配对平衡、能释放 ${Math.round(AUTO_RELEASE_RATIO * 100)}% 的区间${keepText}`;
+    const want = wantTokens === null ? `${Math.round(AUTO_RELEASE_RATIO * 100)}%` : `${formatInt(Math.round(wantTokens))} tokens`;
+    const reason = `超线但找不到配对平衡、能释放 ${want} 的安全断点${keepText}`;
     noteAutoTrimStatus(session.id, { ok: false, reason, ratio: pressure.ratio });
     ctx.logger?.warn?.(`[context-compactor] pressure ${(pressure.ratio * 100).toFixed(1)}% over threshold, ${reason}`);
     return null;
@@ -1702,12 +1808,28 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     retention: settings.retention ?? RETENTION_DEFAULT,
   });
   cooldowns.set(session.id, Date.now());
+
+  // 状态里写清三件事：裁了多少、压力从多少降到多少、有没有达目标。
+  const afterRatio = pressure.contextWindow > 0 ? result.afterTokens / pressure.contextWindow : null;
+  const moveText =
+    afterRatio === null
+      ? ''
+      : `，压力 ${(pressure.ratio * 100).toFixed(1)}% → ${(afterRatio * 100).toFixed(1)}%`;
+  const gapText = plan.reached === false
+    ? `（未达目标：安全断点只够释放 ${formatInt(Math.round(plan.released))}，目标 ${formatInt(Math.round(plan.target))}）`
+    : '';
+  const capText = plan.clipped ? `（被单次上限 ${Math.round(capRatio * 100)}% 截断）` : '';
   noteAutoTrimStatus(session.id, {
     ok: true,
-    reason: `裁掉 ${result.count} 条，约 ${result.removedTokens} tokens`,
+    reached: plan.reached !== false,
+    reason: `裁掉 ${result.count} 条，约 ${result.removedTokens} tokens${moveText}${gapText}${capText}`,
     ratio: pressure.ratio,
+    target: plan.target,
   });
-  ctx.logger?.info?.(`[context-compactor] auto trimmed ${result.count} items (~${result.removedTokens} tokens), pressure ${(pressure.ratio * 100).toFixed(1)}%, total ${result.beforeTokens} -> ${result.afterTokens}`);
+  ctx.logger?.info?.(`[context-compactor] auto trimmed ${result.count} items (~${result.removedTokens} tokens), pressure ${(pressure.ratio * 100).toFixed(1)}%, total ${result.beforeTokens} -> ${result.afterTokens}${gapText}${capText}`);
+  if (plan.reached === false) {
+    ctx.logger?.warn?.(`[context-compactor] 未达目标：想要 ${Math.round(plan.target)} tokens，安全断点只给 ${Math.round(plan.released)}`);
+  }
   return result;
 }
 
