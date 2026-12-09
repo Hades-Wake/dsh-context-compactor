@@ -6,6 +6,15 @@
 # 让四个预设等 gate 服务出现后再解析自己的配置。
 # 没有这道屏障，internal/config 钩子可能晚于 preset 解析，
 # compaction-basic 的 auto:false 就改不到。
+#
+# 2026-12-09 22:10 结论：用数组形态，不用 { optional: [...] }。
+# 查过宿主 @deepseek-ai/cordis 的 Inject.resolve（lib/index.js:1563）：
+#   数组 -> 每个 name 当作一个必等依赖；
+#   对象 -> 每个 key 当作**服务名**，value 当作 intercept 配置。
+# 没有 { required, optional } 这种写法，写成对象会把 "optional" 当成一个服务名去等，
+# 而宿主没有这个服务，四个 preset 就会一直 pending，整个 profile 起不来。
+# 顺序保证靠插件内部：provideGateService 会试 ctx / ctx.reflect / ctx.root，
+# 并在 50 / 250 / 1000ms 重试三次；成功后 state.gate = true 并写回执。
 - id: preset-standard
   inject: [contextCompactorGate]
 

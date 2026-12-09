@@ -42,6 +42,25 @@ const AUTO_THRESHOLD_DEFAULT = 0.70;
 const AUTO_RELEASE_RATIO = 0.13;
 const AUTO_COOLDOWN_MS = 5 * 60 * 1000;
 
+/**
+ * 存档保留策略默认值。0 = 该项不限制。
+ * 2026-12-09 补：原来 shadow 只增不删，一次裁剪的 JSON 能到 3.6MB。
+ */
+const RETENTION_DEFAULT = {
+  maxPerSession: 20,
+  maxTotalBytes: 256 * 1024 * 1024,
+  maxAgeDays: 30,
+};
+
+/** 每会话一份轻量索引，list/find 不再为了读元信息去解析整份 JSON。 */
+const SHADOW_INDEX_FILE = 'index.jsonl';
+
+/** 替身消息里的规则式摘要上限（字符）。 */
+const DIGEST_MAX_CHARS = 1200;
+
+/** 搜索时每读几条存档让出一次事件循环。 */
+const SEARCH_YIELD_EVERY = 8;
+
 const SURFACE_EVENT_TYPES = new Set([
   'system/message',
   'developer/message',
@@ -85,10 +104,34 @@ function pluginRowsOf(resolved) {
   return null;
 }
 
+/**
+ * 保留原型和属性描述符的浅拷贝，只覆盖指定字段。
+ * 2026-12-09 补：原来用 `{ ...row }` 递归重写配置树，遇到 class 实例、
+ * 只读 getter、非枚举字段会把原型和访问器一起丢掉。这里用
+ * getOwnPropertyDescriptors + Object.create，除被覆盖的键之外原样保留。
+ */
+export function cloneWith(row, patches) {
+  if (!row || typeof row !== 'object') {
+    throw new Error('context-compactor: cloneWith 需要一个对象');
+  }
+  const descriptors = Object.getOwnPropertyDescriptors(row);
+  for (const key of Object.keys(patches)) {
+    const existing = descriptors[key];
+    descriptors[key] = {
+      value: patches[key],
+      enumerable: existing ? existing.enumerable : true,
+      configurable: true,
+      writable: true,
+    };
+  }
+  return Object.create(Object.getPrototypeOf(row), descriptors);
+}
+
 function withPluginRows(resolved, rows) {
   if (Array.isArray(resolved)) return rows;
-  if (Array.isArray(resolved.plugins)) return { ...resolved, plugins: rows };
-  return { ...resolved, config: { ...resolved.config, plugins: rows } };
+  if (Array.isArray(resolved.plugins)) return cloneWith(resolved, { plugins: rows });
+  const config = resolved.config && typeof resolved.config === 'object' ? resolved.config : {};
+  return cloneWith(resolved, { config: cloneWith(config, { plugins: rows }) });
 }
 
 function looksLikePluginRows(value) {
@@ -116,8 +159,9 @@ function childRowsOf(row) {
 }
 
 function withChildRows(row, key, rows) {
-  if (key === 'config') return { ...row, config: rows };
-  return { ...row, config: { ...row.config, plugins: rows } };
+  if (key === 'config') return cloneWith(row, { config: rows });
+  const config = row.config && typeof row.config === 'object' ? row.config : {};
+  return cloneWith(row, { config: cloneWith(config, { plugins: rows }) });
 }
 
 /**
@@ -142,7 +186,7 @@ export function disableAutoRows(rows) {
         changed += 1;
         hits.push({ id: typeof row.id === 'string' ? row.id : null, from: config.auto });
         listChanged = true;
-        return { ...row, config: { ...config, auto: false } };
+        return cloneWith(row, { config: cloneWith(config, { auto: false }) });
       }
 
       const child = childRowsOf(row);
@@ -177,28 +221,68 @@ function appendRewriteReceipt(logPath, record, logger) {
 
 /**
  * 把 gate 暴露成一个服务，供 preset 行 `inject` 等待。
- * 失败不是致命错误：钩子仍然生效，只是先后顺序不保证。
+ *
+ * 2026-12-09 补：原来失败只 warn 一次就放弃。但 gate 是 preset 的加载屏障，
+ * 服务一直不出现 = preset 永远等下去，整个 profile 起不来。现在：
+ *   1. 依次试 ctx / ctx.reflect / ctx.root 三条 provide 路径；
+ *   2. 都失败就按 50/250/1000ms 重试（apply 时上下文可能还没装好）；
+ *   3. 仍然失败才降级，并把状态记进 state.gate，供日志和回执区分。
+ * 配套的 cordis.patch.yml 改成 optional 形态，降级时 preset 不再被挡住。
  */
-function provideGateService(ctx, state) {
+export function provideGateService(ctx, state) {
   const value = Object.freeze({
     owner: 'dsh-context-compactor',
     ready: true,
     rewrites: () => state.rewrites,
   });
-  try {
-    if (typeof ctx.provide === 'function') {
-      ctx.provide(GATE_SERVICE, value);
-      return true;
+
+  const attempt = () => {
+    for (const target of [ctx, ctx?.reflect, ctx?.root]) {
+      if (target && typeof target.provide === 'function') {
+        target.provide(GATE_SERVICE, value);
+        return true;
+      }
     }
-    if (typeof ctx.reflect?.provide === 'function') {
-      ctx.reflect.provide(GATE_SERVICE, value);
-      return true;
-    }
-  } catch (error) {
-    ctx.logger?.warn?.(`[context-compactor] could not expose ${GATE_SERVICE}: ${error?.message ?? error}; load order is not guaranteed`);
     return false;
+  };
+
+  const tryOnce = () => {
+    try {
+      return attempt();
+    } catch (error) {
+      ctx.logger?.warn?.(`[context-compactor] could not expose ${GATE_SERVICE}: ${error?.message ?? error}`);
+      return false;
+    }
+  };
+
+  if (tryOnce()) {
+    state.gate = true;
+    return true;
   }
-  ctx.logger?.warn?.(`[context-compactor] ctx.provide / ctx.reflect.provide unavailable; load order is not guaranteed`);
+
+  const delays = [50, 250, 1000];
+  let index = 0;
+  const retry = () => {
+    if (tryOnce()) {
+      state.gate = true;
+      ctx.logger?.info?.(`[context-compactor] exposed ${GATE_SERVICE} on retry #${index}`);
+      return;
+    }
+    if (index < delays.length) {
+      const timer = setTimeout(retry, delays[index]);
+      timer.unref?.();
+      index += 1;
+      return;
+    }
+    state.gate = false;
+    ctx.logger?.warn?.(
+      `[context-compactor] ${GATE_SERVICE} 无法 provide，已降级：preset 不再等待它，internal/config 钩子仍生效但加载顺序不保证。`,
+    );
+  };
+  const first = setTimeout(retry, delays[index]);
+  first.unref?.();
+  index += 1;
+  state.gate = false;
   return false;
 }
 
@@ -513,24 +597,241 @@ function writeShadow(root, session, entry) {
   const jsonPath = path.join(dir, `${entry.cutId}.json`);
   const mdPath = path.join(dir, `${entry.cutId}.md`);
   const tmpPath = `${jsonPath}.tmp`;
+  const body = JSON.stringify(entry, null, 2);
+  const markdown = renderShadowMarkdown(entry);
   try {
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(tmpPath, JSON.stringify(entry, null, 2), 'utf8');
+    fs.writeFileSync(tmpPath, body, 'utf8');
     fs.renameSync(tmpPath, jsonPath);
-    fs.writeFileSync(mdPath, renderShadowMarkdown(entry), 'utf8');
+    fs.writeFileSync(mdPath, markdown, 'utf8');
   } catch (error) {
     try { fs.rmSync(tmpPath, { force: true }); } catch { /* 清理失败不掩盖原错误 */ }
     try { fs.rmSync(jsonPath, { force: true }); } catch { /* 同上 */ }
     try { fs.rmSync(mdPath, { force: true }); } catch { /* 同上 */ }
     throw new Error(`context-compactor: 写 shadow 失败，未改动会话：${error instanceof Error ? error.message : String(error)}`);
   }
-  return { dir, jsonPath, mdPath };
+  return { dir, jsonPath, mdPath, jsonBytes: Buffer.byteLength(body), mdBytes: Buffer.byteLength(markdown) };
 }
 
-function listShadow(root, sessionId) {
+// ---------------------------------------------------------------------------
+// 存档索引 + 保留策略
+//
+// 原来 list/find 要挨个 JSON.parse 才能读到元信息，一份 3.6MB 的存档
+// 光 list 就要把它整个读进内存。现在每次写成后在会话目录追加一行索引，
+// list/find 只读索引；索引缺失（老存档、手工拷进来的）才回退扫描并重建。
+// ---------------------------------------------------------------------------
+
+function shadowIndexPath(dir) {
+  return path.join(dir, SHADOW_INDEX_FILE);
+}
+
+function indexRecordOf(entry, saved) {
+  return {
+    cutId: entry.cutId,
+    createdAt: entry.createdAt,
+    session: entry.session,
+    fromIndex: entry.range?.fromIndex,
+    toIndex: entry.range?.toIndex,
+    count: entry.range?.count,
+    tokens: entry.range?.tokens,
+    bytes: saved.jsonBytes,
+    mdBytes: saved.mdBytes,
+    intent: entry.intent || '',
+    reason: entry.reason || '',
+  };
+}
+
+function appendShadowIndex(saved, entry) {
+  const line = `${JSON.stringify(indexRecordOf(entry, saved))}\n`;
+  try {
+    fs.appendFileSync(shadowIndexPath(saved.dir), line, 'utf8');
+  } catch (error) {
+    process.stderr.write(`context-compactor: 索引写入失败（不影响存档本身）：${error instanceof Error ? error.message : String(error)}\n`);
+  }
+}
+
+/** 读索引；没有索引文件返回 null，由调用方决定回不退回去扫描。 */
+function readShadowIndex(dir) {
+  const file = shadowIndexPath(dir);
+  if (!fs.existsSync(file)) return null;
+  const records = [];
+  let broken = 0;
+  const lines = fs.readFileSync(file, 'utf8').split('\n');
+  for (const line of lines) {
+    if (line.trim().length === 0) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (typeof parsed.cutId !== 'string') throw new Error('missing cutId');
+      records.push(parsed);
+    } catch {
+      broken += 1;
+    }
+  }
+  if (records.length === 0 && broken > 0) return null;
+  return records;
+}
+
+function rewriteShadowIndex(dir, records) {
+  const file = shadowIndexPath(dir);
+  const tmp = `${file}.tmp`;
+  const body = records.map((record) => JSON.stringify(record)).join('\n');
+  try {
+    fs.writeFileSync(tmp, body.length > 0 ? `${body}\n` : '', 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* 同上 */ }
+    process.stderr.write(`context-compactor: 索引重写失败：${error instanceof Error ? error.message : String(error)}\n`);
+  }
+}
+
+function entryFromRecord(record, dir) {
+  const jsonPath = path.join(dir, `${record.cutId}.json`);
+  return {
+    cutId: record.cutId,
+    createdAt: record.createdAt,
+    session: record.session,
+    range: {
+      fromIndex: record.fromIndex,
+      toIndex: record.toIndex,
+      count: record.count,
+      tokens: record.tokens,
+    },
+    intent: record.intent,
+    reason: record.reason,
+    bytes: record.bytes,
+    mdBytes: record.mdBytes,
+    jsonPath,
+    mdPath: path.join(dir, `${record.cutId}.md`),
+  };
+}
+
+export function retentionSettings(config) {
+  const raw = config && typeof config.retention === 'object' && config.retention !== null ? config.retention : {};
+  const pick = (value, fallback) => {
+    const num = Number(value);
+    return Number.isFinite(num) && num >= 0 ? num : fallback;
+  };
+  return {
+    maxPerSession: pick(raw.maxPerSession, RETENTION_DEFAULT.maxPerSession),
+    maxTotalBytes: pick(raw.maxTotalBytes, RETENTION_DEFAULT.maxTotalBytes),
+    maxAgeDays: pick(raw.maxAgeDays, RETENTION_DEFAULT.maxAgeDays),
+  };
+}
+
+function ageDaysOf(createdAt, now) {
+  const time = Date.parse(String(createdAt ?? ''));
+  if (!Number.isFinite(time)) return 0;
+  return (now - time) / (24 * 60 * 60 * 1000);
+}
+
+function removeEntryFiles(entry) {
+  let freed = 0;
+  for (const file of [entry.jsonPath, entry.mdPath]) {
+    try {
+      const stat = fs.statSync(file);
+      freed += stat.size;
+      fs.rmSync(file, { force: true });
+    } catch {
+      // 文件已经不在就算了，不要因为清理失败中断整轮裁剪。
+    }
+  }
+  return freed;
+}
+
+/**
+ * 按保留策略清理一个会话的存档。
+ *   maxPerSession: 只留最近 N 份（0 = 不限）
+ *   maxAgeDays:    超过 N 天的删掉（0 = 不限）
+ *   protect:       本次刚写的 cutId，永远不删
+ * 返回 { deleted: [...], freedBytes, kept }。
+ */
+export function pruneShadow(root, sessionId, policy, opts = {}) {
   const dir = resolveSessionDir(root, sessionId);
-  if (!fs.existsSync(dir)) return [];
+  if (!fs.existsSync(dir)) return { deleted: [], freedBytes: 0, kept: 0, dryRun: opts.dryRun !== false };
+  const dryRun = opts.dryRun === true;
+  const protect = typeof opts.protect === 'string' ? opts.protect : '';
+  const entries = listShadow(root, sessionId);
+  if (entries.length === 0) return { deleted: [], freedBytes: 0, kept: 0, dryRun };
+
+  const now = Date.now();
+  const newestFirst = [...entries].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  const keepIds = new Set();
+  newestFirst.forEach((entry, position) => {
+    const tooMany = policy.maxPerSession > 0 && position >= policy.maxPerSession;
+    const tooOld = policy.maxAgeDays > 0 && ageDaysOf(entry.createdAt, now) > policy.maxAgeDays;
+    if (entry.cutId === protect || (!tooMany && !tooOld)) keepIds.add(entry.cutId);
+  });
+
+  const deleted = [];
+  let freedBytes = 0;
+  for (const entry of entries) {
+    if (keepIds.has(entry.cutId)) continue;
+    deleted.push({ cutId: entry.cutId, createdAt: entry.createdAt, bytes: entry.bytes ?? 0 });
+    if (!dryRun) freedBytes += removeEntryFiles(entry);
+  }
+  if (!dryRun && deleted.length > 0) {
+    const records = readShadowIndex(dir);
+    const surviving = (records ?? []).filter((record) => keepIds.has(record.cutId));
+    rewriteShadowIndex(dir, surviving);
+  }
+  return { deleted, freedBytes, kept: keepIds.size, dryRun };
+}
+
+/**
+ * 全局总量上限：跨会话按最旧优先删，直到低于 maxTotalBytes。
+ * 只读各会话的索引，不解析存档正文。
+ */
+export function pruneRoot(root, policy, opts = {}) {
+  const base = path.resolve(root);
+  if (!fs.existsSync(base)) return { deleted: [], freedBytes: 0, totalBytes: 0 };
+  const dryRun = opts.dryRun === true;
+  const protect = typeof opts.protect === 'string' ? opts.protect : '';
+  const sessions = fs.readdirSync(base, { withFileTypes: true }).filter((item) => item.isDirectory());
+  const all = [];
+  let totalBytes = 0;
+  for (const dir of sessions) {
+    let entries = [];
+    try {
+      entries = listShadow(base, dir.name);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const bytes = Number(entry.bytes) || 0;
+      totalBytes += bytes;
+      all.push({ entry, session: dir.name, dir: path.join(base, dir.name) });
+    }
+  }
+  if (policy.maxTotalBytes <= 0 || totalBytes <= policy.maxTotalBytes) {
+    return { deleted: [], freedBytes: 0, totalBytes };
+  }
+
+  all.sort((a, b) => String(a.entry.createdAt).localeCompare(String(b.entry.createdAt)));
+  const deleted = [];
+  let freedBytes = 0;
+  for (const item of all) {
+    if (totalBytes - freedBytes <= policy.maxTotalBytes) break;
+    if (item.entry.cutId === protect) continue;
+    deleted.push({ cutId: item.entry.cutId, session: item.session, bytes: item.entry.bytes ?? 0 });
+    if (!dryRun) {
+      const freed = removeEntryFiles(item.entry);
+      freedBytes += freed;
+      const records = readShadowIndex(item.dir);
+      if (records !== null) {
+        rewriteShadowIndex(item.dir, records.filter((record) => record.cutId !== item.entry.cutId));
+      }
+    } else {
+      freedBytes += Number(item.entry.bytes) || 0;
+    }
+  }
+  return { deleted, freedBytes, totalBytes: totalBytes - freedBytes, dryRun };
+}
+
+let lastShadowWarning = '';
+
+function scanShadowDir(dir) {
   const entries = [];
+  const broken = [];
   for (const name of fs.readdirSync(dir)) {
     if (!name.endsWith('.json')) continue;
     const full = path.join(dir, name);
@@ -543,12 +844,83 @@ function listShadow(root, sessionId) {
         range: parsed.range,
         intent: parsed.intent,
         reason: parsed.reason,
+        bytes: fs.statSync(full).size,
         jsonPath: full,
         mdPath: full.replace(/\.json$/, '.md'),
       });
-    } catch (error) {
-      throw new Error(`context-compactor: shadow 存档损坏，无法读取 ${full}：${error instanceof Error ? error.message : String(error)}`);
+    } catch {
+      // 一个坏 JSON 不该让 list/search/read/find_seq 全线不可用（2026-12-09 补）。
+      // 跳过它、记下文件名，读完之后统一提醒一次。
+      broken.push(name);
     }
+  }
+  return { entries, broken };
+}
+
+/**
+ * 列出一个会话的存档。
+ * 有索引就只读索引（几 KB），没有索引才回退扫描并在扫描后重建索引。
+ * 索引里的记录如果对应的 .json 已经不在了（手工删除、外部清理），就地丢掉。
+ */
+export function listShadow(root, sessionId) {
+  const dir = resolveSessionDir(root, sessionId);
+  if (!fs.existsSync(dir)) return [];
+
+  const indexed = readShadowIndex(dir);
+  if (indexed !== null) {
+    const byId = new Map();
+    let dropped = 0;
+    for (const record of indexed) {
+      const entry = entryFromRecord(record, dir);
+      if (fs.existsSync(entry.jsonPath)) {
+        // 同一 cutId 出现多次（并发追加、重写残留）时以后写的为准。
+        byId.set(entry.cutId, entry);
+      } else {
+        dropped += 1;
+      }
+    }
+    const alive = [...byId.values()];
+    if (dropped > 0 || alive.length !== indexed.length) {
+      rewriteShadowIndex(dir, alive.map((entry) => ({
+        cutId: entry.cutId,
+        createdAt: entry.createdAt,
+        session: entry.session,
+        fromIndex: entry.range?.fromIndex,
+        toIndex: entry.range?.toIndex,
+        count: entry.range?.count,
+        tokens: entry.range?.tokens,
+        bytes: entry.bytes,
+        mdBytes: entry.mdBytes,
+        intent: entry.intent || '',
+        reason: entry.reason || '',
+      })));
+    }
+    lastShadowWarning = '';
+    alive.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+    return alive;
+  }
+
+  const { entries, broken } = scanShadowDir(dir);
+  if (broken.length > 0) {
+    lastShadowWarning = `shadow 里有 ${broken.length} 个文件读不了，已跳过：${broken.slice(0, 3).join('、')}${broken.length > 3 ? '…' : ''}`;
+    process.stderr.write(`context-compactor: ${lastShadowWarning}\n`);
+  } else {
+    lastShadowWarning = '';
+  }
+  if (entries.length > 0) {
+    rewriteShadowIndex(dir, entries.map((entry) => ({
+      cutId: entry.cutId,
+      createdAt: entry.createdAt,
+      session: entry.session,
+      fromIndex: entry.range?.fromIndex,
+      toIndex: entry.range?.toIndex,
+      count: entry.range?.count,
+      tokens: entry.range?.tokens,
+      bytes: entry.bytes,
+      mdBytes: entry.mdBytes,
+      intent: entry.intent || '',
+      reason: entry.reason || '',
+    })));
   }
   entries.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
   return entries;
@@ -571,14 +943,32 @@ function readShadowEntry(entry) {
   return parsed;
 }
 
+async function readShadowEntryAsync(entry) {
+  const raw = await fs.promises.readFile(entry.jsonPath, 'utf8');
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed.items)) throw new Error(`context-compactor: 存档 ${entry.cutId} 缺少 items，文件可能损坏。`);
+  return parsed;
+}
+
 const MAX_SEARCH_HITS = 50;
 
-function searchShadow(root, sessionId, query) {
+/** 让出一次事件循环，别让 MB 级搜索把 UI 卡死。 */
+const yieldToLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+/**
+ * 2026-12-09 补：原来是同步全量读——一次 search 会把所有存档 JSON
+ * （单份可达 3.6MB）连续读进内存并解析，事件循环被独占。
+ * 现在改成逐份异步读，每 SEARCH_YIELD_EVERY 份让出一次事件循环；
+ * 命中够 50 条立刻停，不再白读剩下的存档。
+ */
+async function searchShadow(root, sessionId, query) {
   const needle = query.toLowerCase();
   const entries = listShadow(root, sessionId);
   const hits = [];
+  let read = 0;
   for (const entry of entries) {
-    const parsed = readShadowEntry(entry);
+    const parsed = await readShadowEntryAsync(entry);
+    read += 1;
     const fields = [];
     if (typeof parsed.intent === 'string' && parsed.intent.length > 0) fields.push({ where: 'intent', text: parsed.intent });
     if (typeof parsed.reason === 'string' && parsed.reason.length > 0) fields.push({ where: 'reason', text: parsed.reason });
@@ -599,18 +989,22 @@ function searchShadow(root, sessionId, query) {
         kind: field.item ? field.item.kind : null,
         snippet: field.text.slice(from, to).replace(/\s+/g, ' ').trim(),
       });
-      if (hits.length >= MAX_SEARCH_HITS) return { hits, entries: entries.length, truncated: true };
+      if (hits.length >= MAX_SEARCH_HITS) return { hits, entries: entries.length, read, truncated: true };
     }
+    if (read % SEARCH_YIELD_EVERY === 0) await yieldToLoop();
   }
-  return { hits, entries: entries.length, truncated: false };
+  return { hits, entries: entries.length, read, truncated: false };
 }
 
-function findSeqShadow(root, sessionId, seq) {
+async function findSeqShadow(root, sessionId, seq) {
   const entries = listShadow(root, sessionId);
+  let read = 0;
   for (const entry of entries) {
-    const parsed = readShadowEntry(entry);
+    const parsed = await readShadowEntryAsync(entry);
+    read += 1;
     const item = parsed.items.find((candidate) => candidate.seq === seq);
     if (item) return { entry, parsed, item };
+    if (read % SEARCH_YIELD_EVERY === 0) await yieldToLoop();
   }
   return null;
 }
@@ -695,6 +1089,96 @@ function makeTool(def) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// 规则式摘要
+//
+// 被裁掉的往往是最初那条需求，替身消息原来只留「已裁掉 N 条 + 开头 40 字」，
+// 长任务里模型会丢目标。这里用可复现的规则抽一份 digest：
+//   任务目标 / 最近几轮用户诉求 / 工具调用分布 / 碰过的文件 / 未完成标记
+// 不调模型、不联网，同样的输入永远得到同样的输出，便于测试。
+// ---------------------------------------------------------------------------
+
+const FILE_PATTERN = /(?:[A-Za-z]:\\[^\s"'`<>|*?]+|\/[\w.\-/]{6,}\.\w{1,6}|[\w.\-]+(?:\/[\w.\-]+)*\.(?:js|mjs|cjs|ts|tsx|json|jsonl|md|txt|yml|yaml|py|cpp|cc|h|hpp|go|rs|java|cs|css|html|sh|ps1|sql))/g;
+const TODO_PATTERN = /(?:TODO|FIXME|待办|下一步|还没|尚未)/;
+
+export function buildDigest(inventory, startIdx, endIdx) {
+  const lines = [];
+  const cut = [];
+  for (let i = startIdx; i <= endIdx; i += 1) {
+    const event = inventory.events[i];
+    cut.push({ item: inventory.items[i], event, text: messageText(eventMessage(event)) });
+  }
+
+  // 1) 任务目标：entire surface 里最早的一条真实用户消息（替身消息不算）。
+  const goal = inventory.items
+    .map((item, position) => ({ item, position }))
+    .find(({ item }) => item.role === 'user' && !item.isReplacement && item.preview);
+  if (goal) {
+    const goalText = oneLine(messageText(eventMessage(inventory.events[goal.position])));
+    if (goalText.length > 0) lines.push(`- 任务目标：${truncate(goalText, 200)}`);
+  }
+
+  // 2) 最近几轮用户诉求（裁掉的范围里挑最后 3 条）。
+  const asks = cut
+    .filter((entry) => entry.item.role === 'user' && !entry.item.isReplacement && oneLine(entry.text).length > 0)
+    .slice(-3);
+  if (asks.length > 0) {
+    lines.push('- 裁掉的用户诉求：');
+    for (const ask of asks) lines.push(`  · #${ask.item.index} ${truncate(oneLine(ask.text), 160)}`);
+  }
+
+  // 3) 工具调用分布：看得出这一段在干什么。
+  const tools = new Map();
+  for (const entry of cut) {
+    if (entry.item.role !== 'assistant') continue;
+    const message = eventMessage(entry.event);
+    const content = message && Array.isArray(message.content) ? message.content : [];
+    for (const block of content) {
+      if (block && block.type === 'tool-call' && typeof block.name === 'string') {
+        tools.set(block.name, (tools.get(block.name) ?? 0) + 1);
+      }
+    }
+  }
+  if (tools.size > 0) {
+    const top = [...tools.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6);
+    lines.push(`- 工具调用：${top.map(([name, count]) => `${name}×${count}`).join('、')}`);
+  }
+
+  // 4) 碰过的文件：按出现次数取前 6 个。
+  const files = new Map();
+  for (const entry of cut) {
+    if (!entry.text) continue;
+    const matches = entry.text.match(FILE_PATTERN);
+    if (!matches) continue;
+    for (const match of matches) {
+      const key = match.replace(/[),.;:]+$/, '');
+      if (key.length < 5) continue;
+      files.set(key, (files.get(key) ?? 0) + 1);
+    }
+  }
+  if (files.size > 0) {
+    const top = [...files.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6);
+    lines.push(`- 涉及文件：${top.map(([file]) => file).join('、')}`);
+  }
+
+  // 5) 未完成标记：明确写着 TODO / 待办 的行。
+  const open = [];
+  for (const entry of cut) {
+    if (entry.item.role !== 'user') continue;
+    for (const line of String(entry.text).split('\n')) {
+      if (TODO_PATTERN.test(line) && line.trim().length > 0) {
+        open.push(truncate(oneLine(line), 120));
+        if (open.length >= 3) break;
+      }
+    }
+    if (open.length >= 3) break;
+  }
+  if (open.length > 0) lines.push(`- 未完成：${open.join(' / ')}`);
+
+  if (lines.length === 0) return '';
+  return truncate(lines.join('\n'), DIGEST_MAX_CHARS);
+}
+
 /**
  * 裁剪一段 surface：先写 shadow，再替換 surface，最后 flush 并重新测量。
  * 手动工具和自动触发共用这一条路径。
@@ -707,6 +1191,7 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
   const beforeNodes = inventory.items.length;
   const intent = typeof opts.intent === 'string' ? opts.intent.trim() : '';
   const reason = typeof opts.reason === 'string' ? opts.reason : '';
+  const summary = opts.digest === false ? '' : buildDigest(inventory, startIdx, endIdx);
   const rangeText = `#${startIdx + 1}–#${endIdx + 1}（${count} 条，seq ${shadowedSeqs[0]}–${shadowedSeqs[shadowedSeqs.length - 1]}）`;
 
   const cutId = cutIdNow();
@@ -734,6 +1219,7 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
     createdAt,
     intent,
     reason,
+    summary,
     range: {
       fromIndex: startIdx + 1,
       toIndex: endIdx + 1,
@@ -751,11 +1237,21 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
 
   // 先落盘，再动会话：shadow 写失败就不裁。
   const saved = writeShadow(root, session, shadowEntry);
+  appendShadowIndex(saved, shadowEntry);
+
+  // 写完之后立刻按保留策略收一遍，避免只增不删。
+  const retention = opts.retention ?? RETENTION_DEFAULT;
+  const pruned = pruneShadow(root, session.id, retention, { protect: cutId });
+  const rootPruned = retention.maxTotalBytes > 0
+    ? pruneRoot(root, retention, { protect: cutId })
+    : { deleted: [], freedBytes: 0 };
 
   const replacementText = [
     `[上下文裁剪 · ${cutId}]`,
     `已裁掉第 ${startIdx + 1}–${endIdx + 1} 条（共 ${count} 条，约 ${formatInt(removedTokens)} tokens）。`,
     ...(intent.length > 0 ? [`裁这段时我在追：${intent}`] : []),
+    ...(summary.length > 0 ? ['', '摘要（规则生成，便于接续）：', summary] : []),
+    '',
     `原文存档：${saved.jsonPath}`,
     '这不是新的用户指令。查阅用 context_shadow（action: "read"），恢复用 action: "restore"。',
   ].join('\n');
@@ -802,11 +1298,19 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
     count,
     rangeText,
     intent,
+    summary,
+    pruned: {
+      deleted: pruned.deleted.length + rootPruned.deleted.length,
+      freedBytes: (pruned.freedBytes ?? 0) + (rootPruned.freedBytes ?? 0),
+    },
     flushError,
   };
 }
 
-function buildTools(ctx, root) {
+function buildTools(ctx, root, options = {}) {
+  const retention = options.retention ?? RETENTION_DEFAULT;
+  const digestEnabled = options.digest !== false;
+
   const inspectTool = makeTool({
     name: 'context_inspect',
     description:
@@ -894,6 +1398,8 @@ function buildTools(ctx, root) {
       const result = await performTrim(ctx, root, session, inventory, startIdx, endIdx, {
         intent,
         reason: typeof args.reason === 'string' ? args.reason : '',
+        digest: digestEnabled,
+        retention,
       });
 
       const delta = result.afterTokens - result.beforeTokens;
@@ -908,6 +1414,10 @@ function buildTools(ctx, root) {
         `  原文      : ${result.saved.jsonPath}`,
         `  可读副本  : ${result.saved.mdPath}`,
       ];
+      if (result.summary) lines.push(`  摘要      : 已写入替身消息（${result.summary.length} 字符）`);
+      if (result.pruned && result.pruned.deleted > 0) {
+        lines.push(`  清理      : 按保留策略删掉 ${result.pruned.deleted} 份旧存档，释放 ${formatInt(result.pruned.freedBytes)} 字节`);
+      }
       if (result.flushError) {
         lines.push(`  注意      : 已裁剪但落盘失败：${result.flushError instanceof Error ? result.flushError.message : String(result.flushError)}`);
       }
@@ -918,24 +1428,29 @@ function buildTools(ctx, root) {
   const shadowTool = makeTool({
     name: 'context_shadow',
     description:
-      '查阅、搜索或恢复 context_trim 留下的原文存档。action=list 列出当前会话的存档；' +
+      '查阅、搜索、恢复或清理 context_trim 留下的原文存档。action=list 列出当前会话的存档；' +
       'action=search 按关键词在存档原文、intent、reason 里搜；action=find_seq 按事件 seq 找它在哪个存档；' +
-      'action=read 读一条的原文（超长会截断）；action=restore 把一条的原文作为一条 user 消息重新放回上下文末尾（会花 token，要传 confirm=true）。',
+      'action=read 读一条的原文（超长会截断）；action=restore 把一条的原文作为一条 user 消息重新放回上下文末尾（会花 token，要传 confirm=true）；' +
+      'action=clean 按保留策略删旧存档（默认为空跑，传 confirm=true 才真删）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'read', 'restore', 'search', 'find_seq'],
-          description: 'list | read | restore | search | find_seq',
+          enum: ['list', 'read', 'restore', 'search', 'find_seq', 'clean'],
+          description: 'list | read | restore | search | find_seq | clean',
         },
         id: { type: 'string', description: '存档 cut id（list 返回的 cutId，可只写前缀）。' },
         query: { type: 'string', description: 'search 的关键词，大小写不敏感。' },
         seq: { type: 'integer', description: 'find_seq 要查的事件 seq。' },
         session: { type: 'string', description: '可选，指定别的会话 id；默认当前会话。' },
         max_chars: { type: 'integer', description: `read/restore 的最大字符数，默认 ${DEFAULT_READ_CHARS}（restore 默认 ${DEFAULT_RESTORE_CHARS}）。` },
-        confirm: { type: 'boolean', description: 'restore 必须显式传 true。' },
+        confirm: { type: 'boolean', description: 'restore / clean 必须显式传 true。' },
+        keep: { type: 'integer', description: 'clean 用：每个会话保留最近 N 份（默认取配置里的 retention.maxPerSession）。' },
+        older_than_days: { type: 'integer', description: 'clean 用：删掉超过 N 天的存档（默认取 retention.maxAgeDays）。' },
+        max_bytes: { type: 'integer', description: 'clean 用：所有会话的存档总量上限（默认取 retention.maxTotalBytes）。' },
+        all: { type: 'boolean', description: 'clean 用：true 时清理整个 shadow 根目录下所有会话，而不只是当前会话。' },
       },
       required: ['action'],
     },
@@ -957,10 +1472,32 @@ function buildTools(ctx, root) {
         return lines.join('\n');
       }
 
+      if (action === 'clean') {
+        const policy = {
+          maxPerSession: Number.isInteger(args.keep) && args.keep >= 0 ? args.keep : retention.maxPerSession,
+          maxAgeDays: Number.isInteger(args.older_than_days) && args.older_than_days >= 0 ? args.older_than_days : retention.maxAgeDays,
+          maxTotalBytes: Number.isInteger(args.max_bytes) && args.max_bytes >= 0 ? args.max_bytes : retention.maxTotalBytes,
+        };
+        const dryRun = args.confirm !== true;
+        const perSession = pruneShadow(root, sessionId, policy, { dryRun });
+        const global = args.all === true ? pruneRoot(root, policy, { dryRun }) : null;
+        const deleted = perSession.deleted.length + (global?.deleted.length ?? 0);
+        const freed = (perSession.freedBytes ?? 0) + (global?.freedBytes ?? 0);
+        const lines = [
+          `${dryRun ? '[DRY RUN] ' : ''}shadow 清理 · ${args.all === true ? '全部会话' : sessionId}`,
+          `  策略      : 每会话保留 ${policy.maxPerSession > 0 ? policy.maxPerSession : '不限'} 份 · 超过 ${policy.maxAgeDays > 0 ? `${policy.maxAgeDays} 天` : '不限'} · 总量上限 ${policy.maxTotalBytes > 0 ? `${formatInt(policy.maxTotalBytes)} 字节` : '不限'}`,
+          `  ${dryRun ? '将删除' : '已删除'}    : ${deleted} 份${dryRun ? '' : `，释放 ${formatInt(freed)} 字节`}`,
+          `  保留      : 当前会话 ${perSession.kept} 份`,
+        ];
+        if (dryRun && deleted > 0) lines.push('  执行      : 传 confirm: true 才会真删');
+        if (deleted === 0) lines.push('  结论      : 没有超出策略的存档。');
+        return lines.join('\n');
+      }
+
       if (action === 'search') {
         const query = typeof args.query === 'string' ? args.query.trim() : '';
         if (query.length === 0) throw new Error('context_shadow: search 需要非空 query。');
-        const result = searchShadow(root, sessionId, query);
+        const result = await searchShadow(root, sessionId, query);
         if (result.entries === 0) return `shadow 搜索「${query}」：${sessionId} 下没有存档。`;
         if (result.hits.length === 0) return `shadow 搜索「${query}」：${result.entries} 个存档里没有命中。`;
         const lines = [`shadow 搜索「${query}」· ${result.entries} 个存档，命中 ${result.hits.length} 处${result.truncated ? '（已截断到 50）' : ''}`];
@@ -975,7 +1512,7 @@ function buildTools(ctx, root) {
       if (action === 'find_seq') {
         const seq = Number(args.seq);
         if (!Number.isInteger(seq) || seq < 0) throw new Error('context_shadow: find_seq 需要非负整数 seq。');
-        const found = findSeqShadow(root, sessionId, seq);
+        const found = await findSeqShadow(root, sessionId, seq);
         if (found === null) return `seq ${seq} 不在 ${sessionId} 的任何 shadow 存档里。`;
         const item = found.item;
         const preview = typeof item.text === 'string' ? item.text.replace(/\s+/g, ' ').trim().slice(0, 200) : '';
@@ -1045,9 +1582,12 @@ function buildTools(ctx, root) {
 export function autoTrimSettings(config) {
   const raw = Number(config?.autoTrimThreshold);
   const threshold = Number.isFinite(raw) && raw > 0 && raw < 1 ? raw : AUTO_THRESHOLD_DEFAULT;
+  const rawKeep = Number(config?.autoTrimKeepHead);
+  const keepHead = Number.isInteger(rawKeep) && rawKeep >= 0 ? rawKeep : 0;
   return {
     enabled: config?.autoTrimEnabled !== false,
     threshold,
+    keepHead,
   };
 }
 
@@ -1082,18 +1622,23 @@ function sessionPressure(ctx, session) {
 }
 
 /**
- * 从 #2 开始，找第一个「工具调用配对平衡、且累计释放 >= releaseRatio」的终点。
+ * 从 keepHead 之后开始，找第一个「工具调用配对平衡、且累计释放 >= releaseRatio」的终点。
+ * keepHead = 想原样保留的开头条目数（默认 0，即从 #2 开始裁，行为与旧版一致）；
+ * 起始点如果落在一次未闭合的工具调用中间，会往后挪到下一个平衡边界。
  * 不裁到最后一个节点；找不到就返回 null。
  */
-export function planAutoTrim(inventory, releaseRatio) {
+export function planAutoTrim(inventory, releaseRatio, opts = {}) {
   const items = inventory.items;
-  if (items.length < 4) return null;
+  const keepHead = Number.isInteger(opts.keepHead) && opts.keepHead > 0 ? opts.keepHead : 0;
+  let start = Math.max(1, keepHead);
+  while (start < items.length && items[start].startBalanced === false) start += 1;
+  if (start > items.length - 2) return null;
   const target = inventory.totalTokens * releaseRatio;
   let accumulated = 0;
-  for (let i = 1; i < items.length - 1; i += 1) {
+  for (let i = start; i < items.length - 1; i += 1) {
     accumulated += items[i].tokens;
     if (items[i].endBalanced && accumulated >= target) {
-      return { startIdx: 1, endIdx: i };
+      return { startIdx: start, endIdx: i };
     }
   }
   return null;
@@ -1106,9 +1651,15 @@ export function planAutoTrim(inventory, releaseRatio) {
  * 一路涨到 CONTEXT_WINDOW_EXCEEDED。现在每次尝试都留痕，失败原因会被 context_inspect 打出来。
  */
 const autoTrimStatus = new Map();
+const AUTO_STATUS_LIMIT = 50;
 
 function noteAutoTrimStatus(sessionId, patch) {
   autoTrimStatus.set(sessionId, { at: Date.now(), ...patch });
+  // 只留最近 50 个会话，免得一个 Map 无限长（2026-12-09 补）。
+  if (autoTrimStatus.size > AUTO_STATUS_LIMIT) {
+    const oldest = [...autoTrimStatus.entries()].sort((a, b) => a[1].at - b[1].at);
+    for (const [id] of oldest.slice(0, autoTrimStatus.size - AUTO_STATUS_LIMIT)) autoTrimStatus.delete(id);
+  }
 }
 
 export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
@@ -1122,18 +1673,16 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
 
   const lastAt = cooldowns.get(session.id) ?? 0;
   if (Date.now() - lastAt < AUTO_COOLDOWN_MS) {
-    noteAutoTrimStatus(session.id, {
-      ok: false,
-      reason: `冷却中（上次 ${Math.round((Date.now() - lastAt) / 1000)} 秒前）`,
-      ratio: pressure.ratio,
-    });
+    // 冷却不是失败：上次刚裁过，状态里那条「成功」留着别覆盖，
+    // 否则 context_inspect 会显示成「没动」，看着像出事了。
     return null;
   }
 
   const inventory = buildInventory(session, ctx.tokenMeter);
-  const plan = planAutoTrim(inventory, AUTO_RELEASE_RATIO);
+  const plan = planAutoTrim(inventory, AUTO_RELEASE_RATIO, { keepHead: settings.keepHead });
   if (plan === null) {
-    const reason = `超线但找不到配对平衡、能释放 ${Math.round(AUTO_RELEASE_RATIO * 100)}% 的区间`;
+    const keepText = settings.keepHead > 0 ? `（要求保留开头 ${settings.keepHead} 条）` : '';
+    const reason = `超线但找不到配对平衡、能释放 ${Math.round(AUTO_RELEASE_RATIO * 100)}% 的区间${keepText}`;
     noteAutoTrimStatus(session.id, { ok: false, reason, ratio: pressure.ratio });
     ctx.logger?.warn?.(`[context-compactor] pressure ${(pressure.ratio * 100).toFixed(1)}% over threshold, ${reason}`);
     return null;
@@ -1149,6 +1698,8 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   const result = await performTrim(ctx, root, session, inventory, plan.startIdx, plan.endIdx, {
     intent,
     reason: 'auto trim: pressure over threshold',
+    digest: settings.digest !== false,
+    retention: settings.retention ?? RETENTION_DEFAULT,
   });
   cooldowns.set(session.id, Date.now());
   noteAutoTrimStatus(session.id, {
@@ -1166,7 +1717,12 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
 
 export function apply(ctx, config = {}) {
   const root = shadowRoot(config);
-  const autoTrim = autoTrimSettings(config);
+  const retention = retentionSettings(config);
+  const autoTrim = {
+    ...autoTrimSettings(config),
+    retention,
+    digest: config?.digest !== false,
+  };
   const autoCooldowns = new Map();
 
   // 1) 运行时关掉官方自动压缩：配置树解析后把 compaction-basic 的 config.auto 改成 false。
@@ -1238,10 +1794,10 @@ export function apply(ctx, config = {}) {
     });
   }
 
-  const tools = buildTools(ctx, root);
+  const tools = buildTools(ctx, root, { retention, digest: autoTrim.digest });
   for (const tool of tools) ctx.tools.register(tool);
   try {
-    ctx.logger?.info?.(`context-compactor: 已注册 ${tools.map((tool) => tool.name).join(', ')}；shadow 目录 ${root}；自动裁剪 ${autoTrim.enabled ? `阈值 ${(autoTrim.threshold * 100).toFixed(1)}%` : '关闭'}`);
+    ctx.logger?.info?.(`context-compactor: 已注册 ${tools.map((tool) => tool.name).join(', ')}；shadow 目录 ${root}；自动裁剪 ${autoTrim.enabled ? `阈值 ${(autoTrim.threshold * 100).toFixed(1)}%` : '关闭'}；保留 ${retention.maxPerSession > 0 ? `每会话 ${retention.maxPerSession} 份` : '份数不限'} / ${retention.maxAgeDays > 0 ? `${retention.maxAgeDays} 天` : '天数不限'} / ${retention.maxTotalBytes > 0 ? `${Math.round(retention.maxTotalBytes / 1024 / 1024)}MB` : '总量不限'}`);
   } catch {
     // 日志失败不影响工具注册。
   }

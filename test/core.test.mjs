@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { apply, disableAutoRows, planAutoTrim, autoTrimSettings, maybeAutoTrim, resolveSessionDir } from '../index.js';
+import { apply, disableAutoRows, planAutoTrim, autoTrimSettings, maybeAutoTrim, resolveSessionDir, listShadow } from '../index.js';
 
 /**
  * 最小 Session 替身：只实现插件用到的 surface.nodes / eventAt / append / log。
@@ -496,6 +496,17 @@ test('第二次自动裁剪的开头片段不会指回替身消息', async (t) =
   if (second) {
     assert.ok(!second.intent.includes('上下文裁剪'), `intent 指回了替身消息：${second.intent}`);
   }
+});
+
+test('一个坏 JSON 不会让 listShadow 全线报错', (t) => {
+  const root = tempRoot(t);
+  const dir = resolveSessionDir(root, 'session-x');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'good.json'), JSON.stringify({ cutId: 'cut-1', createdAt: '2026-12-09T00:00:00Z' }));
+  fs.writeFileSync(path.join(dir, 'bad.json'), '{ this is not json');
+  const entries = listShadow(root, 'session-x');
+  assert.equal(entries.length, 1, '坏文件被跳过，好文件照常列出来');
+  assert.equal(entries[0].cutId, 'cut-1');
 });
 
 test('resolveSessionDir 挡住路径穿越和非法 id', () => {
