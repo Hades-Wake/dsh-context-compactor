@@ -1,6 +1,6 @@
 {
   "name": "dsh-context-compactor",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Manual context compaction tools for DeepSeek Harness: inspect the surface, trim a chosen range, keep the original in a shadow archive.",
   "type": "module",
   "main": "index.js",

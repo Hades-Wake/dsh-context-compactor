@@ -233,9 +233,31 @@ function cutIdNow() {
   return `cut-${stamp}-${randomUUID().slice(0, 6)}`;
 }
 
-function safeFileName(id) {
+export function safeFileName(id) {
   if (typeof id !== 'string' || !/^[A-Za-z0-9._-]+$/.test(id)) throw new Error(`context-compactor: 非法的存档 id：${String(id)}`);
   return id;
+}
+
+/**
+ * 把会话 id 解析成 shadow 下的目录，并且只允许落在 root 里面。
+ * 2026-12-09 补：context_shadow 的 `session` 参数原来直接进 path.join，
+ * 传 `../../xxx` 就能穿出 shadow 目录去读别处的 JSON。这里做两道检查：
+ * 字符白名单 + 解析后的绝对路径必须仍在 root 内。
+ */
+export function resolveSessionDir(root, sessionId) {
+  if (typeof sessionId !== 'string' || sessionId.trim().length === 0) {
+    throw new Error('context-compactor: 会话 id 不能为空。');
+  }
+  const id = sessionId.trim();
+  if (!/^[A-Za-z0-9._-]+$/.test(id) || id === '.' || id === '..') {
+    throw new Error(`context-compactor: 非法的会话 id：${id}`);
+  }
+  const base = path.resolve(root);
+  const resolved = path.resolve(base, id);
+  if (resolved !== base && !resolved.startsWith(base + path.sep)) {
+    throw new Error(`context-compactor: 会话 id 逃出了 shadow 目录：${id}`);
+  }
+  return resolved;
 }
 
 // ---------------------------------------------------------------------------
@@ -484,7 +506,7 @@ function renderShadowMarkdown(entry) {
 }
 
 function writeShadow(root, session, entry) {
-  const dir = path.join(root, session.id);
+  const dir = resolveSessionDir(root, session.id);
   const jsonPath = path.join(dir, `${entry.cutId}.json`);
   const mdPath = path.join(dir, `${entry.cutId}.md`);
   const tmpPath = `${jsonPath}.tmp`;
@@ -503,7 +525,7 @@ function writeShadow(root, session, entry) {
 }
 
 function listShadow(root, sessionId) {
-  const dir = path.join(root, sessionId);
+  const dir = resolveSessionDir(root, sessionId);
   if (!fs.existsSync(dir)) return [];
   const entries = [];
   for (const name of fs.readdirSync(dir)) {
@@ -625,6 +647,15 @@ function renderInventory(inventory, opts) {
   lines.push('');
   lines.push('裁剪：context_trim 的 from_index/to_index 是这里的 #序号（含端点）；也可以用 from_seq/to_seq 或 from_token/to_token。');
   lines.push('注意：第 1 条是系统提示，不能裁；范围两端必须落在工具调用配对平衡的边界上。');
+  const autoState = autoTrimStatus.get(inventory.sessionId);
+  if (autoState) {
+    const ago = Math.max(0, Math.round((Date.now() - autoState.at) / 1000));
+    const head = autoState.ok ? '成功' : '没动';
+    const ratio = Number.isFinite(autoState.ratio) ? ` · 当时压力 ${(autoState.ratio * 100).toFixed(1)}%` : '';
+    lines.push(`自动裁剪：上次${head}（${ago} 秒前）· ${autoState.reason}${ratio}`);
+  } else {
+    lines.push('自动裁剪：本会话还没尝试过（压力到阈值才会动手）。');
+  }
   return lines.join('\n');
 }
 
@@ -1019,9 +1050,11 @@ export function autoTrimSettings(config) {
 
 /** 当前 surface 估算量 / 模型窗口。读不到窗口就返回 null，不猜。 */
 function sessionPressure(ctx, session) {
-  // 分子必须用 pressureTokens（prompt 侧实际发给模型的量，含 system prompt 与工具定义），
-  // 不能用 measure().totalTokens —— 那是 surface 消息的量，实测只有它的一半，
-  // 拿它比阈值会让自动裁剪永远不触发（2026-12-09 查到的坑）。
+  // 优先用 pressureTokens：它是 DSH 压力表和官方自动压缩用的那个数，和窗口同源。
+  // 实测（2026-12-09）它和 measure().totalTokens 基本相等（299,271 vs 298,844），
+  // 不是差一倍——早先这里写过「surface 只有一半」，那是把哨兵打印的 surface 数字
+  // 误当成 measure() 的返回值，判断错了，注释已经改正。
+  // 用 pressureTokens 的好处是同源、不会和 UI 上的百分比打架；它缺失时退回 measure。
   let pressure = null;
   try {
     pressure = ctx.tokenMeter.contextPressure(session) || null;
@@ -1063,27 +1096,61 @@ export function planAutoTrim(inventory, releaseRatio) {
   return null;
 }
 
+/**
+ * 每次自动裁剪的结论，按会话记着，供 context_inspect 显示。
+ * 2026-12-09 补：原来失败只写日志，模型和用户都看不见——
+ * 官方自动压缩被本插件关了，这里要是也不响，DSH 就会既不压也不报错，
+ * 一路涨到 CONTEXT_WINDOW_EXCEEDED。现在每次尝试都留痕，失败原因会被 context_inspect 打出来。
+ */
+const autoTrimStatus = new Map();
+
+function noteAutoTrimStatus(sessionId, patch) {
+  autoTrimStatus.set(sessionId, { at: Date.now(), ...patch });
+}
+
 export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   const pressure = sessionPressure(ctx, session);
-  if (pressure === null) return null;
+  if (pressure === null) {
+    noteAutoTrimStatus(session.id, { ok: false, reason: '读不到上下文窗口或压力，这一轮放弃' });
+    ctx.logger?.warn?.('[context-compactor] 读不到 contextWindow/pressure，自动裁剪这一轮无法判断，跳过');
+    return null;
+  }
   if (pressure.ratio < settings.threshold) return null;
 
   const lastAt = cooldowns.get(session.id) ?? 0;
-  if (Date.now() - lastAt < AUTO_COOLDOWN_MS) return null;
+  if (Date.now() - lastAt < AUTO_COOLDOWN_MS) {
+    noteAutoTrimStatus(session.id, {
+      ok: false,
+      reason: `冷却中（上次 ${Math.round((Date.now() - lastAt) / 1000)} 秒前）`,
+      ratio: pressure.ratio,
+    });
+    return null;
+  }
 
   const inventory = buildInventory(session, ctx.tokenMeter);
   const plan = planAutoTrim(inventory, AUTO_RELEASE_RATIO);
   if (plan === null) {
-    ctx.logger?.info?.(`[context-compactor] pressure ${(pressure.ratio * 100).toFixed(1)}% over threshold, but no balanced range releases ${Math.round(AUTO_RELEASE_RATIO * 100)}%`);
+    const reason = `超线但找不到配对平衡、能释放 ${Math.round(AUTO_RELEASE_RATIO * 100)}% 的区间`;
+    noteAutoTrimStatus(session.id, { ok: false, reason, ratio: pressure.ratio });
+    ctx.logger?.warn?.(`[context-compactor] pressure ${(pressure.ratio * 100).toFixed(1)}% over threshold, ${reason}`);
     return null;
   }
 
-  const intent = `自动：压力 ${(pressure.ratio * 100).toFixed(1)}%`;
+  // 替身消息只写「已裁掉 N 条」会丢掉任务目标（被裁的 #2 往往就是最初那条需求），
+  // 所以把开头一条用户消息的片段带上，给后来的自己留个线索。
+  const firstUser = inventory.items.find((item) => item.index >= 2 && item.role === 'user' && item.preview);
+  const opener = firstUser ? `；开头是「${firstUser.preview.slice(0, 40)}」` : '';
+  const intent = `自动：压力 ${(pressure.ratio * 100).toFixed(1)}%${opener}`;
   const result = await performTrim(ctx, root, session, inventory, plan.startIdx, plan.endIdx, {
     intent,
     reason: 'auto trim: pressure over threshold',
   });
   cooldowns.set(session.id, Date.now());
+  noteAutoTrimStatus(session.id, {
+    ok: true,
+    reason: `裁掉 ${result.count} 条，约 ${result.removedTokens} tokens`,
+    ratio: pressure.ratio,
+  });
   ctx.logger?.info?.(`[context-compactor] auto trimmed ${result.count} items (~${result.removedTokens} tokens), pressure ${(pressure.ratio * 100).toFixed(1)}%, total ${result.beforeTokens} -> ${result.afterTokens}`);
   return result;
 }
