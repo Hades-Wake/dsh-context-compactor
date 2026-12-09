@@ -399,11 +399,11 @@ test('disableAutoRows finds the engine in a bare group config array', () => {
   assert.equal(result.rows[0].config[0].config.auto, false);
 });
 
-test('autoTrimSettings defaults to 0.69 and accepts an override', () => {
-  assert.equal(autoTrimSettings({}).threshold, 0.69);
+test('autoTrimSettings defaults to 0.70 and accepts an override', () => {
+  assert.equal(autoTrimSettings({}).threshold, 0.7);
   assert.equal(autoTrimSettings({}).enabled, true);
   assert.equal(autoTrimSettings({ autoTrimThreshold: 0.02 }).threshold, 0.02);
-  assert.equal(autoTrimSettings({ autoTrimThreshold: 5 }).threshold, 0.69);
+  assert.equal(autoTrimSettings({ autoTrimThreshold: 5 }).threshold, 0.7);
   assert.equal(autoTrimSettings({ autoTrimEnabled: false }).enabled, false);
 });
 
@@ -430,7 +430,7 @@ test('planAutoTrim starts at #2 and stops at the first balanced 10% release', ()
 test('maybeAutoTrim fires over threshold with an auto intent and respects cooldown', async (t) => {
   const harness = makeHarness(tempRoot(t), { contextWindow: 100 });
   const session = buildSession();
-  const settings = { enabled: true, threshold: 0.69 };
+  const settings = { enabled: true, threshold: 0.7 };
   const cooldowns = new Map();
   const beforeNodes = session.surface.nodes.length;
 
@@ -455,15 +455,15 @@ test('maybeAutoTrim fires over threshold with an auto intent and respects cooldo
 });
 
 test('maybeAutoTrim 按 pressureTokens 判定，不用 surface totalTokens', async (t) => {
-  // 回归测试（2026-12-09）：曾经拿 measure().totalTokens 当分子，它只有 pressureTokens 的一半，
-  // 于是 69% 阈值永远到不了、自动裁剪等于没装。这里让 surface 很小而 pressureTokens 到 75%。
+  // 验证判定口径：压力到线就裁，哪怕 surface 量看着还小。
+  // （2026-12-09 一度误判「旧代码永远不触发」，实测 18:44 触发过一次；这两条测的是口径，不是补 bug。）
   const harness = makeHarness(tempRoot(t), { contextWindow: 1000, pressureTokens: 750 });
   const session = buildSession();
   const result = await maybeAutoTrim(
     harness.ctx,
     harness.root,
     session,
-    { enabled: true, threshold: 0.69 },
+    { enabled: true, threshold: 0.7 },
     new Map(),
   );
   assert.ok(result, 'pressureTokens 超阈值就该裁，哪怕 surface 很小');
@@ -474,12 +474,12 @@ test('maybeAutoTrim 在 pressureTokens 缺席时退到 surface 量', async (t) =
   const harness = makeHarness(tempRoot(t), { contextWindow: 1000 });
   const session = buildSession();
   const measurement = harness.ctx.tokenMeter.measure(session);
-  assert.ok(measurement.totalTokens / 1000 < 0.69, 'surface 量确实低于阈值');
+  assert.ok(measurement.totalTokens / 1000 < 0.7, 'surface 量确实低于阈值');
   const result = await maybeAutoTrim(
     harness.ctx,
     harness.root,
     session,
-    { enabled: true, threshold: 0.69 },
+    { enabled: true, threshold: 0.7 },
     new Map(),
   );
   assert.equal(result, null, '没有压力采样就不该乱裁');
