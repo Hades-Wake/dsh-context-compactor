@@ -485,6 +485,19 @@ test('maybeAutoTrim 在 pressureTokens 缺席时退到 surface 量', async (t) =
   assert.equal(result, null, '没有压力采样就不该乱裁');
 });
 
+test('第二次自动裁剪的开头片段不会指回替身消息', async (t) => {
+  const harness = makeHarness(tempRoot(t), { contextWindow: 100 });
+  const session = buildSession();
+  const settings = { enabled: true, threshold: 0.7 };
+  const first = await maybeAutoTrim(harness.ctx, harness.root, session, settings, new Map());
+  assert.ok(first, '第一次应当裁掉一段');
+  const second = await maybeAutoTrim(harness.ctx, harness.root, session, settings, new Map());
+  // 第二次可能因为剩的节点不够平衡而返回 null；只要它裁了，intent 就不能指回自己写的替身消息。
+  if (second) {
+    assert.ok(!second.intent.includes('上下文裁剪'), `intent 指回了替身消息：${second.intent}`);
+  }
+});
+
 test('resolveSessionDir 挡住路径穿越和非法 id', () => {
   const root = path.join(os.tmpdir(), 'shadow-root');
   assert.match(resolveSessionDir(root, 'session-abc-123'), /session-abc-123$/);
