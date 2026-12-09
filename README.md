@@ -53,10 +53,10 @@ dsh plugin --profile <profile> add <解压出来的目录>
 
 6. **`context_shadow` 的 `session` 参数**：0.1.2 及以前直接进 `path.join`，传 `../` 能穿出 shadow 目录。0.1.3 加了白名单和绝对路径校验。
 
-7. **没发 npm，也没有 tag / release**，`github:` 装的是 HEAD，随时会变。要固定就 pin 到 commit sha（`0.1.3` 对应 `6c0f5f2dd2abf2a2cd635b5211911193ee153be6`）：
+7. **没发 npm，也没有 tag / release**，`github:` 装的是 HEAD，随时会变。要固定就 pin 到 commit sha（`0.1.4` 对应 `2ea3ffb358c1c8c4189caaa055943625d3068ee1`）：
 
 ```sh
-dsh plugin --profile <profile> add github:Hades-Wake/dsh-context-compactor#6c0f5f2dd2abf2a2cd635b5211911193ee153be6
+dsh plugin --profile <profile> add github:Hades-Wake/dsh-context-compactor#2ea3ffb358c1c8c4189caaa055943625d3068ee1
 ```
 
 最新 sha 去 commits 页拿：`https://github.com/Hades-Wake/dsh-context-compactor/commits/main`。用版本号（`0.1.3`）装不了、也回退不了，只能记 sha。
@@ -114,7 +114,7 @@ dsh plugin --profile <profile> add github:Hades-Wake/dsh-context-compactor#6c0f5
 
 ## 原理
 
-- 自动裁剪监听 `session/event` 的 `turn/end`，用 `tokenMeter.contextPressure()` 的 `pressureTokens` 算压力（`measure().totalTokens` 只有它一半左右，不能拿来比阈值——0.1.1 修的就是这个），`setImmediate` 里执行，避免和当前事件发布重入。
+- 自动裁剪监听 `session/event` 的 `turn/end`，用 `tokenMeter.contextPressure()` 的 `pressureTokens` 算压力（和 DSH 自己的压力表同源；实测 `measure().totalTokens` 跟它基本相等，不是差一倍——这段更正见 `docs/DETAIL.md`），`setImmediate` 里执行，避免和当前事件发布重入。
 - 裁剪落点是 `session.append('user/message', ..., { surfaceOp: { op: 'replace', startSeq, endSeq } })`，这是 dsh-session 的公开事件入口，与官方压缩替换 surface 用同一机制。
 - 关闭官方自动压缩用的是 `internal/config` 全局钩子：配置树解析完、插件加载前，把 `name === '@deepseek-ai/dsh-compaction-basic'` 的行只改 `config.auto = false`，保留 id、name 和其他字段；幂等，不写 `disabled`。
 - `cordis.patch.yml` 给四个 preset 行加了 `inject: [contextCompactorGate]`，插件 apply 时 provide 这个 gate，保证钩子早于 preset 解析。
