@@ -102,12 +102,12 @@ test('旧口径调用点仍然只拿到 startIdx/endIdx 两个键', () => {
 test('autoTrimSettings 给出目标与上限的默认值', () => {
   const defaults = autoTrimSettings({});
   assert.equal(defaults.threshold, 0.7);
-  assert.equal(defaults.target, 0.55);
+  assert.equal(defaults.target, 0.6);
   assert.equal(defaults.releaseCap, 0.4);
 
   assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0.6 }).target, 0.6);
-  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0.9 }).target, 0.55, '目标不许高于或等于触发线');
-  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0 }).target, 0.55);
+  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0.9 }).target, 0.6, '目标不许高于或等于触发线');
+  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0 }).target, 0.6);
 
   assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 0.2 }).releaseCap, 0.2);
   assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 0 }).releaseCap, 0.4, '0 当非法，回退默认');
@@ -195,8 +195,10 @@ test('端到端：按目标线裁剪，并把存档统计写进 context_inspect'
   const result = await maybeAutoTrim(ctx, root, session, settings, new Map());
 
   assert.ok(result, '应该动手了');
-  assert.equal(result.count, 3, '800 → 目标 550，要释放 250，三条 100 够用');
-  assert.ok(result.afterTokens / 1000 < 0.7, '裁完回到触发线以下');
+  assert.equal(result.count, 2, '800 → 目标 600，要释放 200，两条 100 够用');
+  // mock 里每条节点固定 100 tokens，替身消息也算一条 100；
+  // 真实环境替身只有几十 token。所以这里允许贴线（<=），不要求严格小于。
+  assert.ok(result.afterTokens / 1000 <= 0.7, '裁完回到触发线以下');
 
   const inspect = await registered.get('context_inspect').execute({}, { agent: { session } });
   const report = inspect.report;

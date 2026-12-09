@@ -67,7 +67,7 @@
 
 插件监听 `session/event` 的 `turn/end`（用 `setImmediate` 推迟到当前事件发布结束，避免 `session.append` 重入），按压力（`ctx.tokenMeter.contextPressure(session).pressureTokens` ÷ 模型窗口，与 DSH 自己的压力表同源）触发。超过 `autoTrimThreshold`（默认 0.70）时：
 
-- 从 `#2`（或 `autoTrimKeepHead` 之后）开始，往后找工具调用配对平衡的断点，裁到「累计释放 ≥ 当前压力 − 窗口 × `autoTrimTargetRatio`（默认 0.55）」为止；配不出这么多就裁到最后一个安全断点，并在状态里记「未达目标」。单次释放不超过总量的 `autoTrimReleaseRatio`（默认 0.40，0.1.6 起从「固定比例」改成「上限」）；
+- 从 `#2`（或 `autoTrimKeepHead` 之后）开始，往后找工具调用配对平衡的断点，裁到「累计释放 ≥ 当前压力 − 窗口 × `autoTrimTargetRatio`（默认 0.60）」为止；配不出这么多就裁到最后一个安全断点，并在状态里记「未达目标」。单次释放不超过总量的 `autoTrimReleaseRatio`（默认 0.40，0.1.6 起从「固定比例」改成「上限」）；
 - 替身消息的 intent 写「自动：压力 X%」，正文带一段规则摘要；
 - 同一会话两次自动裁剪至少隔 5 分钟（内存冷却，重启清零）；
 - 找不到安全断点、压力读不到、或裁剪失败时只记日志，不动会话（`context_inspect` 末行能看到上次结论）。
@@ -78,7 +78,7 @@
 - id: context-compactor
   config:
     autoTrimThreshold: 0.70       # 0–1，默认 0.70，触发线
-    autoTrimTargetRatio: 0.55     # 0–1，默认 0.55，裁到这条线；必须低于阈值
+    autoTrimTargetRatio: 0.60     # 0–1，默认 0.60，裁到这条线；必须低于阈值
     autoTrimReleaseRatio: 0.40    # 0–1，默认 0.40，单次释放上限
     autoTrimKeepHead: 0           # 默认 0，原样保留开头 N 条
     autoTrimEnabled: true         # false 关闭自动触发

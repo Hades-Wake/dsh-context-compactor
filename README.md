@@ -45,7 +45,7 @@ dsh plugin --profile <profile> add <解压出来的目录>
 
 2. **改的是宿主私有接口**。`internal/config` 全局钩子、往四个预设行插 `inject`，都不是稳定 API。DSH 升级后可能失效，而失效的表现正好是第 1 条。
 
-3. **阈值和目标都按「窗口」算，但依赖 DSH 的计量**。0.1.6 起不再按 surface 的固定比例释放：过线后要释放的量 = 当前压力 − 目标压力（窗口 × `autoTrimTargetRatio`，默认 0.55），并受 `autoTrimReleaseRatio`（单次释放上限，默认 0.40）约束。压力来自 `pressureTokens / 窗口`，与 DSH 压力表同源；DSH 若改了 token 计量方式，这个关系要重新量。
+3. **阈值和目标都按「窗口」算，但依赖 DSH 的计量**。0.1.6 起不再按 surface 的固定比例释放：过线后要释放的量 = 当前压力 − 目标压力（窗口 × `autoTrimTargetRatio`，默认 0.60），并受 `autoTrimReleaseRatio`（单次释放上限，默认 0.40）约束。压力来自 `pressureTokens / 窗口`，与 DSH 压力表同源；DSH 若改了 token 计量方式，这个关系要重新量。
 
 4. **存档是明文**。`<DSH_HOME>/context-compactor/shadow/<sessionId>/` 下是完整原文，包含工具输出里的文件内容、日志，可能包含密钥。0.1.5 起有保留策略和 `context_shadow { action: "clean" }`，但**默认会自动删**（见第 8 条）；明文本身没有加密。
 
@@ -68,6 +68,23 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 ```
 
 **最稳的用法**：`autoTrimEnabled: false` 关掉自动触发，只把它当「看清上下文 + 手动裁一段 + 原文可查」的工具；确认手动路径稳定了，再考虑开自动。
+
+## 它不解决什么
+
+这个插件治的是**容量**：让上下文别撑爆，被裁掉的东西还能翻回来。它治不了**记忆**。
+
+裁掉的就是裁掉了。存档能查，但模型不会自己想起来去看。一个长会话跑到后面，该记得的目标、约束、约定，靠裁剪是留不住的。
+
+真想让它靠谱，配一个**外部的记忆层**：把重要的事实、判断、约定写进文件或认知图，每次开工先读回来。我们这边用的是自写的灵枢（MDCG，一个 md 认知图，按层存事实、按条件召回），配合日记和交接文件。这不是本仓库交付的东西，但没有它，这个插件只能保证「不爆」，保证不了「记得住」。
+
+## 参考实现
+
+写这个插件前后看过/抄过的东西，思路各异，供想自己做的人参考：
+
+- [dsh-compaction-weave](https://github.com/NightFrost42/dsh-compaction-weave) —— 换掉官方引擎名、自己接管 `ctx.compaction`。本插件的 `internal/config` 钩子写法是从它抄的。
+- [dsh-mind](https://github.com/umbapalur-cloud/dsh-mind) —— 「记忆与在场统一层」，把压缩做成降采样：日记先落盘、原文进 archives、能按 seq 取回、压缩请求排队到 idle。本插件 shadow 的「可搜、可按 seq 找、可恢复」对应它的 `mind_search` / `mind_expand`。
+- `dsh-live-compact` —— 同样是换引擎 + 做小切，`shadow.js` 那套存档/搜索/清理的实现比本插件完整得多，值得读。
+- `@deepseek-ai/dsh-compaction-basic`（DSH 自带）—— 看官方怎么做摘要、怎么用锁、触发线怎么算（`min(窗口×0.8, 窗口−输出预留−headroom)`）。
 
 ## 工具
 
@@ -115,7 +132,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
     shadowDir: D:\path\to\shadow      # 可选，默认 ~/.dsh/context-compactor/shadow
     autoTrimEnabled: true             # 可选，默认 true
     autoTrimThreshold: 0.70           # 可选，默认 0.70，触发线
-    autoTrimTargetRatio: 0.55         # 可选，默认 0.55，一次裁到这条线
+    autoTrimTargetRatio: 0.60         # 可选，默认 0.60，一次裁到这条线
     autoTrimReleaseRatio: 0.40        # 可选，默认 0.40，单次释放上限（老版本是固定释放比例）
     autoTrimKeepHead: 0               # 可选，默认 0，原样保留开头 N 条
     digest: true                      # 可选，默认 true，替身消息带规则摘要
