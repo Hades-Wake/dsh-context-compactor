@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { apply, disableAutoRows, planAutoTrim, autoTrimSettings, maybeAutoTrim } from '../index.js';
+import { apply, disableAutoRows, planAutoTrim, autoTrimSettings, maybeAutoTrim, resolveSessionDir } from '../index.js';
 
 /**
  * 最小 Session 替身：只实现插件用到的 surface.nodes / eventAt / append / log。
@@ -436,7 +436,7 @@ test('maybeAutoTrim fires over threshold with an auto intent and respects cooldo
 
   const result = await maybeAutoTrim(harness.ctx, harness.root, session, settings, cooldowns);
   assert.ok(result, 'auto trim ran');
-  assert.match(result.intent, /^自动：压力 \d+\.\d%$/);
+  assert.match(result.intent, /^自动：压力 \d+\.\d%；开头是「/);
   assert.equal(session.surface.nodes.length, beforeNodes - 1, 'two nodes replaced by one');
 
   const replacement = session.events
@@ -467,7 +467,7 @@ test('maybeAutoTrim 按 pressureTokens 判定，不用 surface totalTokens', asy
     new Map(),
   );
   assert.ok(result, 'pressureTokens 超阈值就该裁，哪怕 surface 很小');
-  assert.match(result.intent, /^自动：压力 75\.0%$/);
+  assert.match(result.intent, /^自动：压力 75\.0%；开头是「/);
 });
 
 test('maybeAutoTrim 在 pressureTokens 缺席时退到 surface 量', async (t) => {
@@ -483,4 +483,14 @@ test('maybeAutoTrim 在 pressureTokens 缺席时退到 surface 量', async (t) =
     new Map(),
   );
   assert.equal(result, null, '没有压力采样就不该乱裁');
+});
+
+test('resolveSessionDir 挡住路径穿越和非法 id', () => {
+  const root = path.join(os.tmpdir(), 'shadow-root');
+  assert.match(resolveSessionDir(root, 'session-abc-123'), /session-abc-123$/);
+  for (const bad of ['../evil', '..\\evil', '../../etc', 'C:\\Windows', '/etc/passwd', '', '   ']) {
+    assert.throws(() => resolveSessionDir(root, bad), /非法|逃出|不能为空/, `应当拒绝：${JSON.stringify(bad)}`);
+  }
+  assert.throws(() => resolveSessionDir(root, '..'), /非法|逃出/);
+  assert.throws(() => resolveSessionDir(root, '.'), /非法|逃出/);
 });
