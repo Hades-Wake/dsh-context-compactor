@@ -17,13 +17,25 @@ Manual context trimming for DeepSeek Harness — inspect the surface, cut a chos
 
 ## 安装
 
+**方式一：直接装 GitHub 仓库**（内置命令走 pnpm，pnpm 本身支持 `github:用户/仓库` 这种写法；我没在自己机器上实测过这一条，装不上就换方式二）
+
 ```sh
-dsh plugin --profile <profile> add <本仓库路径或 .tgz>
+dsh plugin --profile <profile> add github:Hades-Wake/dsh-context-compactor
 ```
 
-桌面端也可以走「插件 → 添加插件」，填安装包绝对路径。
+**方式二：下载 ZIP 再装**（GitHub 连不上时的稳妥办法）
 
-安装后重启 profile 生效。
+去 https://github.com/Hades-Wake/dsh-context-compactor 点 Code → Download ZIP，解压到任意目录，然后：
+
+```sh
+dsh plugin --profile <profile> add <解压出来的目录>
+```
+
+**方式三：桌面端点**——「插件 → 添加插件」，填本地目录的绝对路径。
+
+装完重启 profile 生效。卸载就是 `dsh plugin --profile <profile> remove dsh-context-compactor`。
+
+> 注意：本插件会通过 `internal/config` 钩子把官方 `compaction-basic` 的 `config.auto` 改成 `false`（只改这一个字段，不动别的），所以装上之后官方自动压缩不再自动触发，改由本插件在 `turn/end` 时按压力自己裁。不想要这个行为，就卸载插件——钩子跟着消失，配置回到默认。
 
 ## 工具
 
