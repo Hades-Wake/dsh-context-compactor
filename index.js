@@ -1891,8 +1891,21 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
 
   // 替身消息只写「已裁掉 N 条」会丢掉任务目标（被裁的 #2 往往就是最初那条需求），
   // 所以把开头一条用户消息的片段带上，给后来的自己留个线索。
+  //
+  // 2026-12-11 修：压缩摘要（checkpoint）也是 user 角色，会被当成「用户的第一句话」，
+  // 于是替身消息写成「开头是「This is an automatically generated check」」——把摘要的
+  // 开头又抄进上下文，每轮重复。这里把摘要/我们自己写的替身消息都排除掉。
+  const isDigestOrPointer = (text) =>
+    /^This is an automatically generated checkpoint/i.test(text) ||
+    /^\[上下文裁剪\s*·/.test(text) ||
+    /^\)*\(Context trimmed/i.test(text);
   const firstUser = inventory.items.find(
-    (item) => item.index >= 2 && item.role === 'user' && item.preview && !item.isReplacement,
+    (item) =>
+      item.index >= 2 &&
+      item.role === 'user' &&
+      item.preview &&
+      !item.isReplacement &&
+      !isDigestOrPointer(item.preview),
   );
   const opener = firstUser ? `；开头是「${firstUser.preview.slice(0, 40)}」` : '';
   const intent = `自动：压力 ${(pressure.ratio * 100).toFixed(1)}%${opener}`;
