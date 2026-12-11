@@ -23,6 +23,7 @@ node --test test/core.test.mjs test/eng-debt.test.mjs test/target-pressure.test.
 `performTrim` 在裁剪之前先调一次模型，把被裁那段压成交接条。用的是宿主现成的 `ctx.llm.stream()`（`@deepseek-ai/dsh-llm`），没有新增依赖。
 
 - **模型选择**：显式 `summaryProvider` + `summaryModel` > 会话当前路由（`session.requestHeader().config`）> provider 列表里第一个带 flash/mini/lite/small/nano 的模型 > 第一个可用模型。默认走会话同款路由，摘要是低频操作，质量够用就行。
+  - 补记（2026-12-11 晚）：真实 `llm.listProviders()` 只返回 `id` / `name`，没有 `models`，所以「同 provider 挑便宜型号」只在 provider 元数据带 `models` 时生效；桌面默认实际走会话当前路由。要指定就配 `summaryProvider` + `summaryModel`。
 - **必须 await**：整个调用是异步的，不会同步卡事件循环。
 - **超时 60 秒**：`AbortController` 让适配器停下，同时用 `Promise.race` 兜住不认 signal 的适配器。
 - **失败一定兜底**：没有 llm 服务、找不到 provider/model、抛错、超时、返回空文本，全部退回 `buildDigest()`。摘要失败绝不等于不裁——压力该降还得降。选模型/取服务这些前置步骤的异常也被包住；`performTrim` 外层再兜一层，摘要路径任何意外都只降级、不阻断裁剪。
