@@ -22,7 +22,7 @@ node --test test/core.test.mjs test/eng-debt.test.mjs test/target-pressure.test.
 
 `overCap` 是节点粒度下的取舍，不是计算错：单条消息本身就超过上限，不能切一半。默认保持 `trim`（裁这一个节点并标注）；新增 `autoTrimOverCapPolicy: "skip"`，让要严格不超上限的人选择不动。
 
-注意前提：只剩一条可裁消息时（受「不裁最后一个节点」保护），`planAutoTrim` 直接返回 `null`，`overCap` 分支不会发生。所以「总量 100 / 上限 40 / 单节点 60 仍返回 60」只在至少还有两条可裁消息时成立；只剩一条时连 60 都不裁。
+注意前提：`if (start > items.length - 2) return null` 卡的是「可裁消息数为 0」——系统提示之外只剩最后那一条（它受「不裁最后一个节点」保护）时直接返回 `null`，`overCap` 分支不会发生。所以「总量 100 / 上限 40 / 单节点 60 仍返回 60」只需要**一条**可裁消息（系统提示外至少两条），不是两条可裁；只有连这一条都没有时才连 60 都不裁。
 
 `skip` 的代价要在文档里说清：高密度会话可能永远不裁，最后撞 `CONTEXT_WINDOW_EXCEEDED`。状态行会记「超出上限且策略为 skip」。
 
