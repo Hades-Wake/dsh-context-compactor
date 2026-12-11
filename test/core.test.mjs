@@ -557,3 +557,89 @@ test('resolveSessionDir 挡住路径穿越和非法 id', () => {
   assert.throws(() => resolveSessionDir(root, '..'), /非法|逃出/);
   assert.throws(() => resolveSessionDir(root, '.'), /非法|逃出/);
 });
+
+test('takeOverOfficialAuto 默认跟随 autoTrimEnabled', () => {
+  const calls = [];
+  const makeCtx = () => ({
+    tools: { register() { return () => {}; } },
+    tokenMeter: {
+      measure() { return { nodes: [], totalTokens: 0 }; },
+      contextPressure() { return {}; },
+    },
+    sessions: { async flush() { return true; } },
+    logger: { info() {}, warn() {} },
+    on(name) { calls.push(name); },
+    provide() {},
+  });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-compactor-takeover-'));
+  try {
+    apply(makeCtx(), { shadowDir: root, autoTrimEnabled: false });
+    assert.equal(calls.includes('internal/config'), false, '手动模式默认不接管官方自动压缩');
+
+    calls.length = 0;
+    apply(makeCtx(), { shadowDir: root, autoTrimEnabled: false, takeOverOfficialAuto: true });
+    assert.equal(calls.includes('internal/config'), true, '显式 true 时仍然接管');
+
+    calls.length = 0;
+    apply(makeCtx(), { shadowDir: root, autoTrimEnabled: true });
+    assert.equal(calls.includes('internal/config'), true, '自动模式默认接管');
+
+    calls.length = 0;
+    apply(makeCtx(), { shadowDir: root, autoTrimEnabled: true, takeOverOfficialAuto: false });
+    assert.equal(calls.includes('internal/config'), false, '显式 false 时不接管');
+  } finally {
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 清理失败不掩盖测试 */ }
+  }
+});
+
+test('crossSessionAccess off 挡住其他会话，不回显是否存在', async (t) => {
+  const harness = makeHarness(tempRoot(t));
+  const current = buildSession();
+  const other = buildSession();
+  await invoke(harness, 'context_trim', { from_index: 6, to_index: 7, dry_run: false }, other);
+
+  await assert.rejects(
+    invoke(harness, 'context_shadow', { action: 'list', session: other.id }, current),
+    /未授权访问其他会话/,
+  );
+});
+
+test('crossSessionAccess read 允许跨会话读取，不许恢复或 clean-all', async (t) => {
+  const harness = makeHarness(tempRoot(t), { config: { crossSessionAccess: 'read' } });
+  const current = buildSession();
+  const other = buildSession();
+  const report = await invoke(harness, 'context_trim', { from_index: 6, to_index: 7, dry_run: false }, other);
+  const cutId = report.match(/cut-\d{8}-\d{6}-[a-z0-9]{6}/)[0];
+
+  const list = await invoke(harness, 'context_shadow', { action: 'list', session: other.id }, current);
+  assert.match(list, new RegExp(other.id));
+
+  const read = await invoke(harness, 'context_shadow', { action: 'read', id: cutId, session: other.id }, current);
+  assert.match(read, /hello two/);
+
+  await assert.rejects(
+    invoke(harness, 'context_shadow', { action: 'restore', id: cutId, confirm: true, session: other.id }, current),
+    /恢复只允许当前会话/,
+  );
+  await assert.rejects(
+    invoke(harness, 'context_shadow', { action: 'clean', all: true, confirm: true }, current),
+    /crossSessionAccess: "all"/,
+  );
+});
+
+test('crossSessionAccess all 允许 clean all，但仍不许恢复其他会话', async (t) => {
+  const harness = makeHarness(tempRoot(t), { config: { crossSessionAccess: 'all' } });
+  const current = buildSession();
+  const other = buildSession();
+  await invoke(harness, 'context_trim', { from_index: 6, to_index: 7, dry_run: false }, other);
+  const report = await invoke(harness, 'context_trim', { from_index: 6, to_index: 7, dry_run: false }, other);
+  const cutId = report.match(/cut-\d{8}-\d{6}-[a-z0-9]{6}/)[0];
+
+  const clean = await invoke(harness, 'context_shadow', { action: 'clean', all: true, max_bytes: 1, confirm: true }, current);
+  assert.match(clean, /已删除\s+:\s+[1-9]/);
+
+  await assert.rejects(
+    invoke(harness, 'context_shadow', { action: 'restore', id: cutId, confirm: true, session: other.id }, current),
+    /恢复只允许当前会话/,
+  );
+});

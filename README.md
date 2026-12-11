@@ -35,7 +35,7 @@ dsh plugin --profile <profile> add <解压出来的目录>
 
 装完重启 profile 生效。卸载就是 `dsh plugin --profile <profile> remove dsh-context-compactor`。
 
-> 注意：本插件会通过 `internal/config` 钩子把官方 `compaction-basic` 的 `config.auto` 改成 `false`（只改这一个字段，不动别的），所以装上之后官方自动压缩不再自动触发，改由本插件在 `turn/end` 时按压力自己裁。不想要这个行为，就卸载插件——钩子跟着消失，配置回到默认。
+> 注意：自动裁剪开启时（`autoTrimEnabled: true`，默认），本插件会通过 `internal/config` 钩子把官方 `compaction-basic` 的 `config.auto` 改成 `false`（只改这一个字段，不动别的），改由本插件在 `turn/end` 时按压力自己裁。0.1.7 起手动模式（`autoTrimEnabled: false`）默认**不接管**官方自动压缩；要连官方压缩一起关，显式写 `takeOverOfficialAuto: true`。卸载插件后钩子消失，配置回到默认。
 
 ## 它接管了什么（装之前请看完）
 
@@ -45,7 +45,7 @@ dsh plugin --profile <profile> add <解压出来的目录>
 
 2. **改的是宿主私有接口**。`internal/config` 全局钩子、往四个预设行插 `inject`，都不是稳定 API。DSH 升级后可能失效，而失效的表现正好是第 1 条。
 
-3. **阈值和目标都按「窗口」算，但依赖 DSH 的计量**。0.1.6 起不再按 surface 的固定比例释放：过线后要释放的量 = 当前压力 − 目标压力（窗口 × `autoTrimTargetRatio`，默认 0.60），并受 `autoTrimReleaseRatio`（单次释放上限，默认 0.40）约束。压力来自 `pressureTokens / 窗口`，与 DSH 压力表同源；DSH 若改了 token 计量方式，这个关系要重新量。
+3. **阈值和目标都按「窗口」算，但依赖 DSH 的计量**。0.1.6 起不再按 surface 的固定比例释放：过线后要释放的量 = 当前压力 − 目标压力（窗口 × `autoTrimTargetRatio`，默认 0.60），并受 `autoTrimReleaseRatio`（单次释放上限，默认 0.40）约束。0.1.7 起目标线会被夹到 `[0.01, threshold − 0.05]`，默认值也参与夹取；单次释放按节点粒度生效，最多超出单条节点的大小（标 `overCap`）。压力来自 `pressureTokens / 窗口`，与 DSH 压力表同源；DSH 若改了 token 计量方式，这个关系要重新量。
 
 4. **存档是明文**。`<DSH_HOME>/context-compactor/shadow/<sessionId>/` 下是完整原文，包含工具输出里的文件内容、日志，可能包含密钥。0.1.5 起有保留策略和 `context_shadow { action: "clean" }`，但**默认会自动删**（见第 8 条）；明文本身没有加密。
 
@@ -56,7 +56,7 @@ dsh plugin --profile <profile> add <解压出来的目录>
 7. **没发 npm**，`github:` 不写 ref 装的是 HEAD，随时会变。要固定就按 tag 装（现在有 tag 了）：
 
 ```sh
-dsh plugin --profile <profile> add github:Hades-Wake/dsh-context-compactor#v0.1.4
+dsh plugin --profile <profile> add github:Hades-Wake/dsh-context-compactor#v0.1.7
 ```
 
 回退也是同一个写法，换个 tag 号就行。要更细的粒度也可以 pin commit（`#<sha>`），具体 sha 去 commits 页或 `api.github.com/repos/Hades-Wake/dsh-context-compactor/commits/main` 拿。
@@ -67,7 +67,7 @@ dsh plugin --profile <profile> add github:Hades-Wake/dsh-context-compactor#v0.1.
 retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 ```
 
-**最稳的用法**：`autoTrimEnabled: false` 关掉自动触发，只把它当「看清上下文 + 手动裁一段 + 原文可查」的工具；确认手动路径稳定了，再考虑开自动。
+**最稳的用法**：`autoTrimEnabled: false` 关掉自动触发，只把它当「看清上下文 + 手动裁一段 + 原文可查」的工具；这时默认不接管官方压缩（官方安全网还在）。想让官方压缩也关掉，再写 `takeOverOfficialAuto: true`。
 
 ## 它不解决什么
 
@@ -121,7 +121,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 - `action: "search"`：按关键词搜存档原文、`intent`、`reason`
 - `action: "find_seq"`：按事件 seq 找它在哪个存档
 - `action: "restore"`：把原文作为一条 user 消息放回上下文末尾（要 `confirm: true`，会花 token）
-- `action: "clean"`：按保留策略删旧存档。默认空跑只报告，传 `confirm: true` 才真删；可以临时覆盖策略（`keep` / `older_than_days` / `max_bytes`），`all: true` 删光当前会话
+- `action: "clean"`：按保留策略删旧存档。默认空跑只报告，传 `confirm: true` 才真删；可以临时覆盖策略（`keep` / `older_than_days` / `max_bytes`）。`all: true` 会清理所有会话，需要配置 `crossSessionAccess: "all"` 才放行。
 
 ## 配置
 
@@ -131,10 +131,12 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
   config:
     shadowDir: D:\path\to\shadow      # 可选，默认 ~/.dsh/context-compactor/shadow
     autoTrimEnabled: true             # 可选，默认 true
+    takeOverOfficialAuto: true        # 可选；不写时跟随 autoTrimEnabled（手动模式默认不接管）
     autoTrimThreshold: 0.70           # 可选，默认 0.70，触发线
-    autoTrimTargetRatio: 0.60         # 可选，默认 0.60，一次裁到这条线
+    autoTrimTargetRatio: 0.60         # 可选，默认 0.60，一次裁到这条线；会被夹到 threshold − 0.05 以下
     autoTrimReleaseRatio: 0.40        # 可选，默认 0.40，单次释放上限（老版本是固定释放比例）
     autoTrimKeepHead: 0               # 可选，默认 0，原样保留开头 N 条
+    crossSessionAccess: "off"         # 可选，off | read | all，默认 off
     digest: true                      # 可选，默认 true，替身消息带规则摘要
     retention:                        # 可选，存档保留策略，0 = 该项不限
       maxPerSession: 20
@@ -142,7 +144,9 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
       maxTotalBytes: 268435456
 ```
 
-`autoTrimThreshold` 是压力比例（prompt 侧 `contextPressure().pressureTokens` / 上下文窗口，和 DSH 自己的压力表同源；**不是** surface 消息量）。到线后从 `#2`（或 `autoTrimKeepHead` 之后）开始，找第一个配对平衡、累计释放 ≥「当前压力 − 窗口 × `autoTrimTargetRatio`」的断点裁掉；配不出这么多就裁到最后一个安全断点，并在 `context_inspect` 里记「未达目标」。单次释放不超过总量的 `autoTrimReleaseRatio`。同一会话两次自动裁剪至少隔 5 分钟。
+`autoTrimThreshold` 是压力比例（prompt 侧 `contextPressure().pressureTokens` / 上下文窗口，和 DSH 自己的压力表同源；**不是** surface 消息量）。到线后从 `#2`（或 `autoTrimKeepHead` 之后）开始，找第一个配对平衡、累计释放 ≥「当前压力 − 窗口 × `autoTrimTargetRatio`」且不超过单次上限的断点裁掉。没有这样的断点时：若存在不超上限的平衡断点，取最后一个并记「未达目标（上限截断）」；若最小断点本身就超上限，只裁这一个节点并记「超出上限」（节点粒度下不能把一条消息切一半）。目标线会被夹到低于触发线（`threshold − 0.05`），默认 0.60 也参与夹取。同一会话两次自动裁剪至少隔 5 分钟。
+
+`crossSessionAccess` 控制 `context_shadow` 的 `session` 参数能看多远：`off`（默认）只允许当前会话，`read` 允许跨会话 `list` / `read` / `search` / `find_seq`，`all` 再允许 `clean all` 和跨会话 `clean`。`restore` 永远只允许当前会话——把别人的对话注入进来比读更危险。
 
 > 从 0.1.5 及更早升上来要注意：`autoTrimReleaseRatio` 的含义变了，从「固定释放比例」变成「单次上限」。老配置里如果写着 `0.13`，现在会被当成 13% 的上限——比需要释放的量还小，于是每次都记「未达目标（上限截断）」。删掉这一行（走默认 0.40）或改成 `0.4`。
 
@@ -150,7 +154,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 
 - 自动裁剪监听 `session/event` 的 `turn/end`，用 `tokenMeter.contextPressure()` 的 `pressureTokens` 算压力（和 DSH 自己的压力表同源；实测 `measure().totalTokens` 跟它基本相等，不是差一倍——这段更正见 `docs/DETAIL.md`），`setImmediate` 里执行，避免和当前事件发布重入。
 - 裁剪落点是 `session.append('user/message', ..., { surfaceOp: { op: 'replace', startSeq, endSeq } })`，这是 dsh-session 的公开事件入口，与官方压缩替换 surface 用同一机制。
-- 关闭官方自动压缩用的是 `internal/config` 全局钩子：配置树解析完、插件加载前，把 `name === '@deepseek-ai/dsh-compaction-basic'` 的行只改 `config.auto = false`，保留 id、name 和其他字段；幂等，不写 `disabled`。
+- 关闭官方自动压缩用的是 `internal/config` 全局钩子：自动裁剪开启（或 `takeOverOfficialAuto: true`）时，配置树解析完、插件加载前，把 `name === '@deepseek-ai/dsh-compaction-basic'` 的行只改 `config.auto = false`，保留 id、name 和其他字段；幂等，不写 `disabled`。手动模式默认不注册这个钩子。
 - `cordis.patch.yml` 给四个 preset 行加了 `inject: [contextCompactorGate]`，插件 apply 时 provide 这个 gate，保证钩子早于 preset 解析。
 
 ## 限制

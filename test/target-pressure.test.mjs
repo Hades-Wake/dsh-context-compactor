@@ -49,11 +49,11 @@ test('松：刚过 70%，只裁到目标线就停，不多丢', () => {
 });
 
 test('稠密：条目大，凑够目标就用更少的条数', () => {
-  // 950 / 1000 = 95%，目标 55% → 要释放 400
+  // 950 / 1000 = 95%，目标 55% → 要释放 400；上限 70% = 665，600 不超上限
   const inventory = mkInventory(950, [300, 300, 300, 50]);
   const plan = planAutoTrim(inventory, 0, {
     targetTokens: 950 - 550,
-    maxReleaseRatio: 0.6,
+    maxReleaseRatio: 0.7,
     allowPartial: true,
   });
   assert.equal(plan.target, 400);
@@ -61,6 +61,8 @@ test('稠密：条目大，凑够目标就用更少的条数', () => {
   assert.equal(plan.released, 600);
   assert.ok(plan.released >= plan.target);
   assert.equal(plan.reached, true);
+  assert.equal(plan.capped, false);
+  assert.equal(plan.overCap, false);
 });
 
 test('不够：安全断点凑不出目标，裁到底并标未达目标', () => {
@@ -82,12 +84,32 @@ test('超过单次上限时按上限截断并标记', () => {
   const inventory = mkInventory(720, [80, 90, 100, 100, 100, 100, 150]);
   const plan = planAutoTrim(inventory, 0, {
     targetTokens: 170,
-    maxReleaseRatio: 0.1, // 上限 72 tokens
+    maxReleaseRatio: 0.1, // 上限 72 tokens；第一个平衡点 80 就超了
     allowPartial: true,
   });
   assert.equal(plan.target, 72);
   assert.equal(plan.clipped, true);
-  assert.equal(plan.endIdx, 1, '80 tokens 那条就够了');
+  assert.equal(plan.endIdx, 1, '80 tokens 那条是节点粒度下的最小片段');
+  assert.equal(plan.released, 80);
+  assert.equal(plan.reached, false);
+  assert.equal(plan.overCap, true, '单节点超上限');
+  assert.equal(plan.capped, false);
+});
+
+test('上限内凑不够目标：取最后一个不超上限的断点并标 capped', () => {
+  // 总量 720，目标 500，上限 40% = 288；80+90+100=270 是最后一个 ≤ 上限的断点
+  const inventory = mkInventory(720, [80, 90, 100, 100, 100, 100, 150]);
+  const plan = planAutoTrim(inventory, 0, {
+    targetTokens: 500,
+    maxReleaseRatio: 0.4,
+    allowPartial: true,
+  });
+  assert.equal(plan.target, 288);
+  assert.equal(plan.endIdx, 3);
+  assert.equal(plan.released, 270);
+  assert.equal(plan.reached, false);
+  assert.equal(plan.capped, true, '被上限截断，不是单节点超限');
+  assert.equal(plan.overCap, false);
 });
 
 test('旧口径调用点仍然只拿到 startIdx/endIdx 两个键', () => {
@@ -104,14 +126,29 @@ test('autoTrimSettings 给出目标与上限的默认值', () => {
   assert.equal(defaults.threshold, 0.7);
   assert.equal(defaults.target, 0.6);
   assert.equal(defaults.releaseCap, 0.4);
+  assert.equal(defaults.targetClamped, false);
 
   assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0.6 }).target, 0.6);
-  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0.9 }).target, 0.6, '目标不许高于或等于触发线');
+  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0.9 }).target, 0.65, '高于触发线时夹到 threshold-0.05');
   assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0 }).target, 0.6);
 
   assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 0.2 }).releaseCap, 0.2);
   assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 0 }).releaseCap, 0.4, '0 当非法，回退默认');
   assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 3 }).releaseCap, 0.4);
+});
+
+test('默认目标线也参与夹取：threshold 0.50 时目标 0.45，不再高于触发线', () => {
+  const settings = autoTrimSettings({ autoTrimThreshold: 0.5 });
+  assert.equal(settings.threshold, 0.5);
+  assert.equal(settings.target, 0.45);
+  assert.equal(settings.targetClamped, true);
+  assert.equal(settings.targetClampFrom, 0.6);
+});
+
+test('极低触发线也保证目标低于触发线', () => {
+  const settings = autoTrimSettings({ autoTrimThreshold: 0.06 });
+  assert.ok(settings.target < settings.threshold);
+  assert.ok(settings.target >= 0.001);
 });
 
 // ---------------------------------------------------------------------------

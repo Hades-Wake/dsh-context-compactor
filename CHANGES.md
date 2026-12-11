@@ -1,3 +1,67 @@
+# 0.1.7 四条审查修复
+
+基线是 tag `v0.1.6`（`24639a9`）。这一版只改行为和边界，不重构。
+
+测试：原有 41 条 + 新增 7 条，共 **48 条全过**。
+
+```
+node --test test/core.test.mjs test/eng-debt.test.mjs test/target-pressure.test.mjs   # 48 pass
+```
+
+## 1. 单次释放上限原来只夹目标，不夹实际释放量（真 bug）
+
+`planAutoTrim` 里 `target = min(askTokens, capTokens)` 只夹了目标，选点时仍然按「累计释放 ≥ target 的第一个平衡断点」返回；`accumulated` 是整个节点的累加值，所以总量 100、上限 40、第一条 60 tokens 时会释放 60。
+
+改成三段：
+
+1. **正常**：在「累计释放 ≥ target 且 ≤ cap」的平衡断点里取第一个（最小裁剪），标 `reached: true`。
+2. **被上限截断**：没有断点同时满足两者时，取 ≤ cap 的最后一个平衡断点，标 `capped: true`、`reached: false`，状态写「未达目标：单次上限 X% 只允许释放 A，需要 B」，冷却后再裁一次。
+3. **单节点就超上限**：连一个 ≤ cap 的平衡断点都没有时，只裁第一个平衡断点，标 `overCap: true`。这是节点粒度的物理下限——不能把一条消息切一半；拒绝裁会让高密度会话永远不动，最后撞 `CONTEXT_WINDOW_EXCEEDED`，比超一次上限更严重。
+
+`overCap` / `capped` 会进 `context_inspect` 的状态行。README 写明「上限按节点粒度生效，最多超出单条节点的大小」。
+
+注意：`test/target-pressure.test.mjs` 里「稠密」那条原来把 cap 写成 0.6（570 tokens），却断言释放 600——它恰好编码了旧 bug。现在 cap 改成 0.7（665），断言意图（两条 300 就够）不变。
+
+## 2. 默认目标线可能高于触发线（真 bug）
+
+`autoTrimSettings` 只校验了用户显式传的 `autoTrimTargetRatio < threshold`，默认值 0.60 没参与比较。`autoTrimThreshold: 0.50` 时返回 target 0.60，过线那一刻 `wantTokens` 就是负数，被 `Math.max(0, …)` 吃掉，行为退化。
+
+改成：`target = clamp(有效显式值 ? 显式值 : 默认 0.60, 0.01, threshold − 0.05)`；如果夹完仍然 ≥ threshold，再压到 `threshold − 0.001`。被夹时记 `targetClamped` / `targetClampFrom`，启动日志和 `context_inspect` 都会写。
+
+> 报告里写的是 0.60，本地测的 0.1.6 源码默认值是 0.55；远端 `24639a9` 的提交信息是「目标线默认 0.60（从 0.55 退回）」。两条都 > 0.50，结论一样；请对方贴一下测的 commit 可以对齐数字。
+
+## 3. 手动模式仍然改写官方配置（静态确认）
+
+`apply()` 里 `internal/config` 钩子无条件注册；`autoTrimEnabled: false` 只挡住了 `session/event` 监听。结果是「只当工具用」的人，官方自动压缩照样被关掉。
+
+新增 `takeOverOfficialAuto`：
+
+- 显式 `true` / `false` 优先；
+- 不写时**跟随 `autoTrimEnabled`**：自动裁剪开着就接管，手动模式默认不接管；
+- 不接管时启动日志写「官方自动压缩：未接管」。
+
+这是本版唯一改变默认行为的改动，单独标出来。想保留旧行为（手动裁、但也关官方压缩），显式写 `takeOverOfficialAuto: true`。
+
+## 4. 存档跨会话没有授权边界（确认，且比报告更宽）
+
+`context_shadow` 的 `session` 参数直接进 `resolveSessionDir`，谁传谁的 id 就念谁的存档；`clean` 的 `all: true` 还会 `pruneRoot` 删所有会话。路径穿越 0.1.3 已挡，但归属没有。
+
+新增 `crossSessionAccess: "off" | "read" | "all"`，默认 `"off"`：
+
+- `off`：`session` 必须等于当前会话，否则统一报「未授权访问其他会话的存档」，不回显对方是否存在；
+- `read`：允许 `list` / `read` / `search` / `find_seq` 跨会话，`restore` 和 `clean` 仍限本会话；
+- `all`：再放开 `clean all` 和跨会话 `clean`。
+
+另外 `restore` 无论哪种模式都只允许当前会话的存档——把别人的对话注入进来比读更严重。
+
+## 测试
+
+新增 7 条：上限三段（达标不超、被上限截断、单节点超上限）、`threshold 0.50` 下默认目标被夹、极低触发线、`takeOverOfficialAuto` 跟随/显式覆盖、跨会话 `off` / `read` / `all` 三组。
+
+原有 41 条里改了两处 fixture 常量（上面第 1 条提到的 cap 0.6→0.7；`autoTrimSettings(0.9)` 的期望从 0.6 改成 0.65），断言意图不变。
+
+---
+
 # 0.1.5 工程债清理
 
 基线是 tag `v0.1.4`（`cdcd430`）：`index.js` 1262 行 / 53,992 字节。

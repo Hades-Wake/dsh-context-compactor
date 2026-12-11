@@ -1334,9 +1334,24 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
   };
 }
 
+/**
+ * 跨会话访问策略：off（默认）/ read / all。
+ * 模型不能给自己授权——这是运维配置，不是工具参数。
+ *   off  : session 必须等于当前会话；
+ *   read : 允许 list/read/search/find_seq 跨会话，restore/clean 仍限本会话；
+ *   all  : 再放开 clean all 和跨会话 clean；restore 仍只允许本会话。
+ */
+export function crossSessionSettings(config) {
+  const raw = config?.crossSessionAccess;
+  if (raw === 'read') return 'read';
+  if (raw === 'all') return 'all';
+  return 'off';
+}
+
 function buildTools(ctx, root, options = {}) {
   const retention = options.retention ?? RETENTION_DEFAULT;
   const digestEnabled = options.digest !== false;
+  const crossSessionAccess = options.crossSessionAccess ?? 'off';
 
   const inspectTool = makeTool({
     name: 'context_inspect',
@@ -1498,6 +1513,17 @@ function buildTools(ctx, root, options = {}) {
       const action = args.action;
       const sessionId = typeof args.session === 'string' && args.session.trim().length > 0 ? args.session.trim() : session.id;
 
+      // 跨会话边界：先判权限，再看文件；off 模式不回显对方是否存在。
+      // restore 无论哪种模式都只允许当前会话——把别人的对话注入进来比读更严重。
+      if (sessionId !== session.id) {
+        if (crossSessionAccess === 'off') throw new Error('context_shadow: 未授权访问其他会话的存档。');
+        if (action === 'restore') throw new Error('context_shadow: 恢复只允许当前会话的存档。');
+        if (action === 'clean' && crossSessionAccess !== 'all') throw new Error('context_shadow: 跨会话清理需要 crossSessionAccess: "all"。');
+      }
+      if (action === 'clean' && args.all === true && crossSessionAccess !== 'all') {
+        throw new Error('context_shadow: clean all 会删除所有会话的存档，需要 crossSessionAccess: "all"。');
+      }
+
       if (action === 'list') {
         const entries = listShadow(root, sessionId);
         if (entries.length === 0) return `shadow 存档：${sessionId} 下没有记录。`;
@@ -1623,9 +1649,15 @@ export function autoTrimSettings(config) {
   const threshold = Number.isFinite(raw) && raw > 0 && raw < 1 ? raw : AUTO_THRESHOLD_DEFAULT;
 
   // 目标线必须低于触发线，否则「过线」的那一刻就已经满足目标、没有可释放的量。
+  // 默认值也要参与夹取：0.60 的默认目标在 threshold 0.50 时同样越界。
   const rawTarget = Number(config?.autoTrimTargetRatio);
-  const target =
-    Number.isFinite(rawTarget) && rawTarget > 0 && rawTarget < threshold ? rawTarget : AUTO_TARGET_DEFAULT;
+  const requestedTarget = Number.isFinite(rawTarget) && rawTarget > 0 ? rawTarget : AUTO_TARGET_DEFAULT;
+  const minTarget = 0.01;
+  const maxTarget = Math.max(minTarget, threshold - 0.05);
+  let target = Math.min(maxTarget, Math.max(minTarget, requestedTarget));
+  if (target >= threshold) target = Math.max(0.001, threshold - 0.001);
+  target = Math.round(target * 10000) / 10000;
+  const targetClampFrom = target !== requestedTarget ? requestedTarget : null;
 
   // autoTrimReleaseRatio 从「固定释放比例」改成「单次释放上限」。
   // 老配置里若写死 0.13，现在会变成 13% 的上限——比目标所需还小，于是每次都记「未达目标（上限截断）」。
@@ -1638,6 +1670,8 @@ export function autoTrimSettings(config) {
     enabled: config?.autoTrimEnabled !== false,
     threshold,
     target,
+    targetClamped: targetClampFrom !== null,
+    targetClampFrom,
     releaseCap,
     keepHead,
   };
@@ -1674,13 +1708,13 @@ function sessionPressure(ctx, session) {
 }
 
 /**
- * 从 keepHead 之后开始，找第一个「工具调用配对平衡」的断点。
+ * 从 keepHead 之后开始，找裁剪终点。三段式，保证单次释放量不超上限：
  *
- * 两种口径：
- *   - 旧口径（传 releaseRatio）：累计释放 ≥ 总量 × releaseRatio 就停，返回 { startIdx, endIdx }。
- *   - 目标口径（opts.targetTokens）：累计释放 ≥ targetTokens 就停，返回带 released / target / reached 的结论。
- *     opts.maxReleaseRatio 是硬上限，target 会被它截住；真的凑不够时（opts.allowPartial）
- *     裁到最后一个可裁的安全断点并标 reached = false，由调用方记「未达目标」。
+ *   1. 正常路径：在「累计释放 ≥ target 且 ≤ cap」的平衡断点里取第一个（最小裁剪）。
+ *   2. 被上限截断：没有断点同时满足两者时，取 ≤ cap 的最后一个平衡断点，标 capped；
+ *      由调用方记「未达目标：上限只允许释放 X，需要 Y」，冷却后再裁一次。
+ *   3. 单节点就超上限：连一个 ≤ cap 的平衡断点都没有时，只裁第一个平衡断点，
+ *      标 overCap。这是节点粒度的物理下限——不能把一条消息切一半。
  *
  * keepHead = 想原样保留的开头条目数（默认 0，即从 #2 开始裁）。
  * 起点落在未闭合的工具调用中间时会往后挪到平衡边界。不裁到最后一个节点。
@@ -1703,29 +1737,63 @@ export function planAutoTrim(inventory, releaseRatio, opts = {}) {
   const rich = wanted !== null || opts.allowPartial === true;
 
   let accumulated = 0;
+  let lastUnderCap = -1;
+  let lastUnderCapReleased = 0;
+  let firstBalanced = -1;
+  let firstBalancedReleased = 0;
+
   for (let i = start; i < items.length - 1; i += 1) {
     accumulated += items[i].tokens;
-    if (items[i].endBalanced && accumulated >= target) {
+    if (!items[i].endBalanced) continue;
+    const released = accumulated;
+    if (firstBalanced < 0) {
+      firstBalanced = i;
+      firstBalancedReleased = released;
+    }
+    if (released <= capTokens) {
+      lastUnderCap = i;
+      lastUnderCapReleased = released;
+    }
+    if (released >= target && released <= capTokens) {
       // 旧口径且调用方没要细节时，保持原来的两个键，老调用点不受影响。
       if (!rich) return { startIdx: start, endIdx: i };
-      return { startIdx: start, endIdx: i, released: accumulated, target, reached: true, clipped };
+      return { startIdx: start, endIdx: i, released, target, reached: true, capped: false, overCap: false, clipped };
     }
+    // 累计释放只增不减；越过上限后，后面的断点不可能再回到 cap 以内。
+    if (released > capTokens) break;
   }
 
-  if (!opts.allowPartial) return null;
+  if (opts.allowPartial !== true) return null;
 
-  // 凑不够：裁到最后一个平衡断点，把「没到目标」这件事实带回去，而不是什么都不做。
-  let last = -1;
-  for (let i = items.length - 2; i >= start; i -= 1) {
-    if (items[i].endBalanced) {
-      last = i;
-      break;
-    }
+  // 被上限截断：没有「≥ target 且 ≤ cap」的断点，取 ≤ cap 的最后一个平衡断点。
+  if (lastUnderCap >= 0) {
+    return {
+      startIdx: start,
+      endIdx: lastUnderCap,
+      released: lastUnderCapReleased,
+      target,
+      reached: false,
+      capped: true,
+      overCap: false,
+      clipped,
+    };
   }
-  if (last < 0) return null;
-  let released = 0;
-  for (let i = start; i <= last; i += 1) released += items[i].tokens;
-  return { startIdx: start, endIdx: last, released, target, reached: released >= target, clipped };
+
+  // 单节点就超上限：节点粒度下没法再小，只裁第一个平衡断点并标记。
+  if (firstBalanced >= 0) {
+    return {
+      startIdx: start,
+      endIdx: firstBalanced,
+      released: firstBalancedReleased,
+      target,
+      reached: false,
+      capped: false,
+      overCap: true,
+      clipped,
+    };
+  }
+
+  return null;
 }
 
 /**
@@ -1815,20 +1883,29 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     afterRatio === null
       ? ''
       : `，压力 ${(pressure.ratio * 100).toFixed(1)}% → ${(afterRatio * 100).toFixed(1)}%`;
-  const gapText = plan.reached === false
-    ? `（未达目标：安全断点只够释放 ${formatInt(Math.round(plan.released))}，目标 ${formatInt(Math.round(plan.target))}）`
-    : '';
-  const capText = plan.clipped ? `（被单次上限 ${Math.round(capRatio * 100)}% 截断）` : '';
+  const capTokens = capRatio * pressure.contextWindow;
+  let outcomeText = '';
+  if (plan.reached === false) {
+    if (plan.overCap === true) {
+      outcomeText = `（超出上限：最小可裁片段 ${formatInt(Math.round(plan.released))} > 上限 ${formatInt(Math.round(capTokens))}，节点粒度下无法再小）`;
+    } else if (plan.capped === true) {
+      outcomeText = `（未达目标：单次上限 ${Math.round(capRatio * 100)}% 只允许释放 ${formatInt(Math.round(plan.released))}，需要 ${formatInt(Math.round(plan.target))}）`;
+    } else {
+      outcomeText = `（未达目标：安全断点只够释放 ${formatInt(Math.round(plan.released))}，目标 ${formatInt(Math.round(plan.target))}）`;
+    }
+  }
   noteAutoTrimStatus(session.id, {
     ok: true,
     reached: plan.reached !== false,
-    reason: `裁掉 ${result.count} 条，约 ${result.removedTokens} tokens${moveText}${gapText}${capText}`,
+    capped: plan.capped === true,
+    overCap: plan.overCap === true,
+    reason: `裁掉 ${result.count} 条，约 ${result.removedTokens} tokens${moveText}${outcomeText}`,
     ratio: pressure.ratio,
     target: plan.target,
   });
-  ctx.logger?.info?.(`[context-compactor] auto trimmed ${result.count} items (~${result.removedTokens} tokens), pressure ${(pressure.ratio * 100).toFixed(1)}%, total ${result.beforeTokens} -> ${result.afterTokens}${gapText}${capText}`);
+  ctx.logger?.info?.(`[context-compactor] auto trimmed ${result.count} items (~${result.removedTokens} tokens), pressure ${(pressure.ratio * 100).toFixed(1)}%, total ${result.beforeTokens} -> ${result.afterTokens}${outcomeText}`);
   if (plan.reached === false) {
-    ctx.logger?.warn?.(`[context-compactor] 未达目标：想要 ${Math.round(plan.target)} tokens，安全断点只给 ${Math.round(plan.released)}`);
+    ctx.logger?.warn?.(`[context-compactor] 未达目标/超上限：想要 ${Math.round(plan.target)} tokens，实际释放 ${Math.round(plan.released)}`);
   }
   return result;
 }
@@ -1840,18 +1917,25 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
 export function apply(ctx, config = {}) {
   const root = shadowRoot(config);
   const retention = retentionSettings(config);
+  const crossSessionAccess = crossSessionSettings(config);
   const autoTrim = {
     ...autoTrimSettings(config),
     retention,
     digest: config?.digest !== false,
   };
+  // 是否接管官方自动压缩：显式配置优先；没写时跟随 autoTrimEnabled
+  // （手动模式默认不接管，官方安全网保留）。这是唯一改变默认语义的地方。
+  const takeover =
+    config?.takeOverOfficialAuto === undefined
+      ? autoTrim.enabled
+      : config.takeOverOfficialAuto !== false;
   const autoCooldowns = new Map();
 
   // 1) 运行时关掉官方自动压缩：配置树解析后把 compaction-basic 的 config.auto 改成 false。
   //    幂等：同一棵树（WeakSet）或已经是 auto:false 的行不再改、不再记回执。
   const seenTrees = new WeakSet();
   const rewriteState = { rewrites: 0 };
-  if (typeof ctx.on === 'function') {
+  if (takeover && typeof ctx.on === 'function') {
     ctx.on(
       'internal/config',
       function onInternalConfig(_raw, next) {
@@ -1894,8 +1978,10 @@ export function apply(ctx, config = {}) {
       },
       { global: true },
     );
-  } else {
+  } else if (takeover) {
     ctx.logger?.warn?.('[context-compactor] ctx.on is unavailable; official auto compaction is not rewritten');
+  } else {
+    ctx.logger?.info?.('[context-compactor] 官方自动压缩：未接管（takeOverOfficialAuto=false 或手动模式）');
   }
 
   // 2) 加载顺序屏障：preset 行 inject 这个服务，等它出现后才解析自己的配置。
@@ -1916,10 +2002,13 @@ export function apply(ctx, config = {}) {
     });
   }
 
-  const tools = buildTools(ctx, root, { retention, digest: autoTrim.digest });
+  const tools = buildTools(ctx, root, { retention, digest: autoTrim.digest, crossSessionAccess });
   for (const tool of tools) ctx.tools.register(tool);
   try {
-    ctx.logger?.info?.(`context-compactor: 已注册 ${tools.map((tool) => tool.name).join(', ')}；shadow 目录 ${root}；自动裁剪 ${autoTrim.enabled ? `阈值 ${(autoTrim.threshold * 100).toFixed(1)}% → 目标 ${(autoTrim.target * 100).toFixed(1)}%（单次上限 ${(autoTrim.releaseCap * 100).toFixed(1)}%）` : '关闭'}；保留 ${retention.maxPerSession > 0 ? `每会话 ${retention.maxPerSession} 份` : '份数不限'} / ${retention.maxAgeDays > 0 ? `${retention.maxAgeDays} 天` : '天数不限'} / ${retention.maxTotalBytes > 0 ? `${Math.round(retention.maxTotalBytes / 1024 / 1024)}MB` : '总量不限'}`);
+    const clampText = autoTrim.targetClamped
+      ? `（原 ${(autoTrim.targetClampFrom * 100).toFixed(1)}% 高于触发线 ${(autoTrim.threshold * 100).toFixed(1)}%，已夹取）`
+      : '';
+    ctx.logger?.info?.(`context-compactor: 已注册 ${tools.map((tool) => tool.name).join(', ')}；shadow 目录 ${root}；官方自动压缩 ${takeover ? '已接管' : '未接管'}；自动裁剪 ${autoTrim.enabled ? `阈值 ${(autoTrim.threshold * 100).toFixed(1)}% → 目标 ${(autoTrim.target * 100).toFixed(1)}%${clampText}（单次上限 ${(autoTrim.releaseCap * 100).toFixed(1)}%）` : '关闭'}；跨会话 ${crossSessionAccess}；保留 ${retention.maxPerSession > 0 ? `每会话 ${retention.maxPerSession} 份` : '份数不限'} / ${retention.maxAgeDays > 0 ? `${retention.maxAgeDays} 天` : '天数不限'} / ${retention.maxTotalBytes > 0 ? `${Math.round(retention.maxTotalBytes / 1024 / 1024)}MB` : '总量不限'}`);
   } catch {
     // 日志失败不影响工具注册。
   }
