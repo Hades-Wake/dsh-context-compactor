@@ -135,6 +135,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
     autoTrimThreshold: 0.70           # 可选，默认 0.70，触发线
     autoTrimTargetRatio: 0.60         # 可选，默认 0.60，一次裁到这条线；会被夹到 threshold − 0.05 以下
     autoTrimReleaseRatio: 0.40        # 可选，默认 0.40，单次释放上限（老版本是固定释放比例）
+    autoTrimOverCapPolicy: "trim"     # 可选，trim | skip；单节点超上限时裁还是跳过，默认 trim
     autoTrimKeepHead: 0               # 可选，默认 0，原样保留开头 N 条
     crossSessionAccess: "off"         # 可选，off | read | all，默认 off
     digest: true                      # 可选，默认 true，替身消息带规则摘要
@@ -147,6 +148,8 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 `autoTrimThreshold` 是压力比例（prompt 侧 `contextPressure().pressureTokens` / 上下文窗口，和 DSH 自己的压力表同源；**不是** surface 消息量）。到线后从 `#2`（或 `autoTrimKeepHead` 之后）开始，找第一个配对平衡、累计释放 ≥「当前压力 − 窗口 × `autoTrimTargetRatio`」且不超过单次上限的断点裁掉。没有这样的断点时：若存在不超上限的平衡断点，取最后一个并记「未达目标（上限截断）」；若最小断点本身就超上限，只裁这一个节点并记「超出上限」（节点粒度下不能把一条消息切一半）。目标线会被夹到低于触发线（`threshold − 0.05`），默认 0.60 也参与夹取。同一会话两次自动裁剪至少隔 5 分钟。
 
 `crossSessionAccess` 控制 `context_shadow` 的 `session` 参数能看多远：`off`（默认）只允许当前会话，`read` 允许跨会话 `list` / `read` / `search` / `find_seq`，`all` 再允许 `clean all` 和跨会话 `clean`。`restore` 永远只允许当前会话——把别人的对话注入进来比读更危险。
+
+单次上限统一按窗口算：`contextWindow × autoTrimReleaseRatio`，选点、状态行、日志用同一个绝对值。单个节点本身就超过上限时（`overCap`），默认 `trim` 仍裁这一个节点并标注「超出上限」——节点粒度下没法再小，拒绝裁会让高密度会话永远不动，最后撞 `CONTEXT_WINDOW_EXCEEDED`；要严格不超就写 `autoTrimOverCapPolicy: "skip"`，代价是接受这个停摆风险。
 
 > 从 0.1.5 及更早升上来要注意：`autoTrimReleaseRatio` 的含义变了，从「固定释放比例」变成「单次上限」。老配置里如果写着 `0.13`，现在会被当成 13% 的上限——比需要释放的量还小，于是每次都记「未达目标（上限截断）」。删掉这一行（走默认 0.40）或改成 `0.4`。
 

@@ -1,3 +1,41 @@
+# 0.1.8 上限口径与 overCap 策略
+
+基线是 tag `v0.1.7`（`f1901d9`）。
+
+测试：原有 48 条 + 新增 4 条，共 **52 条全过**。
+
+```
+node --test test/core.test.mjs test/eng-debt.test.mjs test/target-pressure.test.mjs   # 52 pass
+```
+
+## 1. 上限口径不一致（真 bug）
+
+选点用的是 `inventory.totalTokens × releaseCap`（surface 口径），状态行和日志打印的是 `contextWindow × releaseCap`（窗口口径）。两个数不相等，文案就会自相矛盾：surface 720 / 窗口 1000 / 两条 360 的会话会打出「360 > 400」，而实际生效的上限是 288。
+
+改法：
+
+- `planAutoTrim` 新增 `opts.capTokens` 绝对值；传了就用它，没传时仍按 `inventory.totalTokens × maxReleaseRatio` 回退，老调用点不受影响。
+- `maybeAutoTrim` 统一算 `capTokens = contextWindow × releaseCap`，传给选点，状态行和日志用 `plan.capTokens` 同一个数。
+- 复现用例进测试：同一份 inventory，传 `capTokens: 400` 时 `360 ≤ 400` 正常达标；不传时回退 288，才标 `overCap`。
+
+## 2. `autoTrimOverCapPolicy`
+
+`overCap` 是节点粒度下的取舍，不是计算错：单条消息本身就超过上限，不能切一半。默认保持 `trim`（裁这一个节点并标注）；新增 `autoTrimOverCapPolicy: "skip"`，让要严格不超上限的人选择不动。
+
+`skip` 的代价要在文档里说清：高密度会话可能永远不裁，最后撞 `CONTEXT_WINDOW_EXCEEDED`。状态行会记「超出上限且策略为 skip」。
+
+## 3. `targetClamped` 的取整误判
+
+原判断是 `target !== requestedTarget`，而 `target` 先四舍五入了：`0.60004` 会被当成「已夹取」。改成先比较夹取前/后的值，再做四舍五入；`0.60004 → 0.6` 现在算取整，不算夹取。
+
+## 测试
+
+新增 4 条：上限绝对值（同一 inventory 传/不传 `capTokens`）、`targetClamped` 取整、`overCapPolicy` 默认/显式、`skip` 端到端（不动会话，`trim` 仍然动）。
+
+另外 `core.test.mjs` 里那条 `maybeAutoTrim` 端到端原来用 `contextWindow: 100`（surface 约 300），窗口口径下上限只有 40，会把「替换两条」卡成「只替一条」。改成 `contextWindow: 1000` + `pressureTokens: 750`，压力仍是 75%，但上限是符合真实的 400；断言意图不变。
+
+---
+
 # 0.1.7 四条审查修复
 
 基线是 tag `v0.1.6`（`24639a9`）。这一版只改行为和边界，不重构。

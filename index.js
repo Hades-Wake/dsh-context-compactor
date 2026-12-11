@@ -1654,10 +1654,15 @@ export function autoTrimSettings(config) {
   const requestedTarget = Number.isFinite(rawTarget) && rawTarget > 0 ? rawTarget : AUTO_TARGET_DEFAULT;
   const minTarget = 0.01;
   const maxTarget = Math.max(minTarget, threshold - 0.05);
-  let target = Math.min(maxTarget, Math.max(minTarget, requestedTarget));
-  if (target >= threshold) target = Math.max(0.001, threshold - 0.001);
-  target = Math.round(target * 10000) / 10000;
-  const targetClampFrom = target !== requestedTarget ? requestedTarget : null;
+  let clamped = Math.min(maxTarget, Math.max(minTarget, requestedTarget));
+  if (clamped >= threshold) clamped = Math.max(0.001, threshold - 0.001);
+  // 先比较「夹取前/后」的值，再做四舍五入；0.60004 → 0.6 属于取整，不算被夹。
+  const targetClampFrom = clamped !== requestedTarget ? requestedTarget : null;
+  const target = Math.round(clamped * 10000) / 10000;
+
+  // overCap 是节点粒度下的取舍：默认裁（超一点，但别让高密度会话永远不动）；
+  // 需要严格不超上限的人显式写 skip。
+  const overCapPolicy = config?.autoTrimOverCapPolicy === 'skip' ? 'skip' : 'trim';
 
   // autoTrimReleaseRatio 从「固定释放比例」改成「单次释放上限」。
   // 老配置里若写死 0.13，现在会变成 13% 的上限——比目标所需还小，于是每次都记「未达目标（上限截断）」。
@@ -1673,6 +1678,7 @@ export function autoTrimSettings(config) {
     targetClamped: targetClampFrom !== null,
     targetClampFrom,
     releaseCap,
+    overCapPolicy,
     keepHead,
   };
 }
@@ -1718,6 +1724,8 @@ function sessionPressure(ctx, session) {
  *
  * keepHead = 想原样保留的开头条目数（默认 0，即从 #2 开始裁）。
  * 起点落在未闭合的工具调用中间时会往后挪到平衡边界。不裁到最后一个节点。
+ * 上限口径：opts.capTokens 优先（自动裁剪传「窗口 × 比例」）；没给时退回
+ * inventory.totalTokens × maxReleaseRatio。返回的 capTokens 就是实际生效的那个数。
  */
 export function planAutoTrim(inventory, releaseRatio, opts = {}) {
   const items = inventory.items;
@@ -1728,7 +1736,9 @@ export function planAutoTrim(inventory, releaseRatio, opts = {}) {
 
   const total = Number.isFinite(inventory.totalTokens) ? inventory.totalTokens : 0;
   const capRatio = Number.isFinite(opts.maxReleaseRatio) && opts.maxReleaseRatio > 0 ? opts.maxReleaseRatio : null;
-  const capTokens = capRatio === null ? Infinity : total * capRatio;
+  // 上限口径以调用方给的绝对值为准（自动裁剪用窗口 × 比例）；没给时才退回旧的 surface 总量口径。
+  const explicitCap = Number.isFinite(opts.capTokens) && opts.capTokens > 0 ? opts.capTokens : null;
+  const capTokens = explicitCap !== null ? explicitCap : capRatio === null ? Infinity : total * capRatio;
   const wanted = Number.isFinite(opts.targetTokens) && opts.targetTokens > 0 ? opts.targetTokens : null;
   const base = Number.isFinite(releaseRatio) && releaseRatio > 0 ? releaseRatio : 0;
   const askTokens = wanted === null ? total * base : wanted;
@@ -1757,7 +1767,7 @@ export function planAutoTrim(inventory, releaseRatio, opts = {}) {
     if (released >= target && released <= capTokens) {
       // 旧口径且调用方没要细节时，保持原来的两个键，老调用点不受影响。
       if (!rich) return { startIdx: start, endIdx: i };
-      return { startIdx: start, endIdx: i, released, target, reached: true, capped: false, overCap: false, clipped };
+      return { startIdx: start, endIdx: i, released, target, capTokens, reached: true, capped: false, overCap: false, clipped };
     }
     // 累计释放只增不减；越过上限后，后面的断点不可能再回到 cap 以内。
     if (released > capTokens) break;
@@ -1772,6 +1782,7 @@ export function planAutoTrim(inventory, releaseRatio, opts = {}) {
       endIdx: lastUnderCap,
       released: lastUnderCapReleased,
       target,
+      capTokens,
       reached: false,
       capped: true,
       overCap: false,
@@ -1786,6 +1797,7 @@ export function planAutoTrim(inventory, releaseRatio, opts = {}) {
       endIdx: firstBalanced,
       released: firstBalancedReleased,
       target,
+      capTokens,
       reached: false,
       capped: false,
       overCap: true,
@@ -1836,6 +1848,8 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   // 调用方没给 target（老调用点、手搓 settings）时退回旧的固定比例口径。
   const targetRatio = Number.isFinite(settings.target) ? settings.target : null;
   const capRatio = Number.isFinite(settings.releaseCap) ? settings.releaseCap : AUTO_RELEASE_CAP_DEFAULT;
+  // 上限统一按窗口算：选点、状态行、日志都用这一个绝对值。
+  const capTokens = capRatio * pressure.contextWindow;
   const wantTokens =
     targetRatio === null ? null : Math.max(0, pressure.totalTokens - targetRatio * pressure.contextWindow);
 
@@ -1844,12 +1858,14 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
       ? planAutoTrim(inventory, AUTO_RELEASE_RATIO, {
           keepHead: settings.keepHead,
           maxReleaseRatio: capRatio,
+          capTokens,
           allowPartial: true,
         })
       : planAutoTrim(inventory, 0, {
           keepHead: settings.keepHead,
           targetTokens: wantTokens,
           maxReleaseRatio: capRatio,
+          capTokens,
           allowPartial: true,
         });
 
@@ -1859,6 +1875,17 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     const reason = `超线但找不到配对平衡、能释放 ${want} 的安全断点${keepText}`;
     noteAutoTrimStatus(session.id, { ok: false, reason, ratio: pressure.ratio });
     ctx.logger?.warn?.(`[context-compactor] pressure ${(pressure.ratio * 100).toFixed(1)}% over threshold, ${reason}`);
+    return null;
+  }
+
+  // 严格不超上限的选项：overCap 时直接不动，把原因留给 context_inspect。
+  // 代价是高密度会话可能永远不裁，最后撞 CONTEXT_WINDOW_EXCEEDED；默认仍是 trim。
+  if (plan.overCap === true && settings.overCapPolicy === 'skip') {
+    const basis = Number.isFinite(plan.capTokens) ? plan.capTokens : capTokens;
+    const reason = `超出上限且策略为 skip：最小可裁片段 ${formatInt(Math.round(plan.released))} > 上限 ${formatInt(Math.round(basis))}，未裁`;
+    noteAutoTrimStatus(session.id, { ok: false, reason, ratio: pressure.ratio, overCap: true });
+    ctx.logger?.warn?.(`[context-compactor] ${reason}`);
+    cooldowns.set(session.id, Date.now());
     return null;
   }
 
@@ -1883,11 +1910,11 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     afterRatio === null
       ? ''
       : `，压力 ${(pressure.ratio * 100).toFixed(1)}% → ${(afterRatio * 100).toFixed(1)}%`;
-  const capTokens = capRatio * pressure.contextWindow;
+  const capBasis = Number.isFinite(plan.capTokens) ? plan.capTokens : capTokens;
   let outcomeText = '';
   if (plan.reached === false) {
     if (plan.overCap === true) {
-      outcomeText = `（超出上限：最小可裁片段 ${formatInt(Math.round(plan.released))} > 上限 ${formatInt(Math.round(capTokens))}，节点粒度下无法再小）`;
+      outcomeText = `（超出上限：最小可裁片段 ${formatInt(Math.round(plan.released))} > 上限 ${formatInt(Math.round(capBasis))}，节点粒度下无法再小）`;
     } else if (plan.capped === true) {
       outcomeText = `（未达目标：单次上限 ${Math.round(capRatio * 100)}% 只允许释放 ${formatInt(Math.round(plan.released))}，需要 ${formatInt(Math.round(plan.target))}）`;
     } else {
@@ -2008,7 +2035,7 @@ export function apply(ctx, config = {}) {
     const clampText = autoTrim.targetClamped
       ? `（原 ${(autoTrim.targetClampFrom * 100).toFixed(1)}% 高于触发线 ${(autoTrim.threshold * 100).toFixed(1)}%，已夹取）`
       : '';
-    ctx.logger?.info?.(`context-compactor: 已注册 ${tools.map((tool) => tool.name).join(', ')}；shadow 目录 ${root}；官方自动压缩 ${takeover ? '已接管' : '未接管'}；自动裁剪 ${autoTrim.enabled ? `阈值 ${(autoTrim.threshold * 100).toFixed(1)}% → 目标 ${(autoTrim.target * 100).toFixed(1)}%${clampText}（单次上限 ${(autoTrim.releaseCap * 100).toFixed(1)}%）` : '关闭'}；跨会话 ${crossSessionAccess}；保留 ${retention.maxPerSession > 0 ? `每会话 ${retention.maxPerSession} 份` : '份数不限'} / ${retention.maxAgeDays > 0 ? `${retention.maxAgeDays} 天` : '天数不限'} / ${retention.maxTotalBytes > 0 ? `${Math.round(retention.maxTotalBytes / 1024 / 1024)}MB` : '总量不限'}`);
+    ctx.logger?.info?.(`context-compactor: 已注册 ${tools.map((tool) => tool.name).join(', ')}；shadow 目录 ${root}；官方自动压缩 ${takeover ? '已接管' : '未接管'}；自动裁剪 ${autoTrim.enabled ? `阈值 ${(autoTrim.threshold * 100).toFixed(1)}% → 目标 ${(autoTrim.target * 100).toFixed(1)}%${clampText}（单次上限 ${(autoTrim.releaseCap * 100).toFixed(1)}%，overCap ${autoTrim.overCapPolicy}）` : '关闭'}；跨会话 ${crossSessionAccess}；保留 ${retention.maxPerSession > 0 ? `每会话 ${retention.maxPerSession} 份` : '份数不限'} / ${retention.maxAgeDays > 0 ? `${retention.maxAgeDays} 天` : '天数不限'} / ${retention.maxTotalBytes > 0 ? `${Math.round(retention.maxTotalBytes / 1024 / 1024)}MB` : '总量不限'}`);
   } catch {
     // 日志失败不影响工具注册。
   }

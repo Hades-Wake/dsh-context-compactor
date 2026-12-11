@@ -428,7 +428,8 @@ test('planAutoTrim starts at #2 and stops at the first balanced 10% release', ()
 });
 
 test('maybeAutoTrim fires over threshold with an auto intent and respects cooldown', async (t) => {
-  const harness = makeHarness(tempRoot(t), { contextWindow: 100 });
+  // 窗口 1000、压力 750（75%），上限按窗口算 400；surface 只有三百多，不会被 40 这种小上限卡住。
+  const harness = makeHarness(tempRoot(t), { contextWindow: 1000, pressureTokens: 750 });
   const session = buildSession();
   const settings = { enabled: true, threshold: 0.7 };
   const cooldowns = new Map();

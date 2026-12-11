@@ -151,6 +151,76 @@ test('极低触发线也保证目标低于触发线', () => {
   assert.ok(settings.target >= 0.001);
 });
 
+test('targetClamped 只认真正的夹取，不把取整当夹取', () => {
+  const rounded = autoTrimSettings({ autoTrimTargetRatio: 0.60004 });
+  assert.equal(rounded.target, 0.6);
+  assert.equal(rounded.targetClamped, false, '0.60004 → 0.6 是取整，不是夹取');
+
+  const clamped = autoTrimSettings({ autoTrimTargetRatio: 0.9 });
+  assert.equal(clamped.target, 0.65);
+  assert.equal(clamped.targetClamped, true);
+  assert.equal(clamped.targetClampFrom, 0.9);
+});
+
+test('autoTrimOverCapPolicy 默认 trim，显式 skip 才生效', () => {
+  assert.equal(autoTrimSettings({}).overCapPolicy, 'trim');
+  assert.equal(autoTrimSettings({ autoTrimOverCapPolicy: 'skip' }).overCapPolicy, 'skip');
+  assert.equal(autoTrimSettings({ autoTrimOverCapPolicy: 'nonsense' }).overCapPolicy, 'trim');
+});
+
+test('上限用绝对值时选点和文案是同一个数：surface 720 / 窗口 1000 / cap 400', () => {
+  const inventory = mkInventory(720, [360, 360]);
+
+  // 窗口口径 cap 400：360 ≤ 400，正常达标，不该标 overCap。
+  const under = planAutoTrim(inventory, 0, {
+    targetTokens: 170,
+    maxReleaseRatio: 0.4,
+    capTokens: 400,
+    allowPartial: true,
+  });
+  assert.equal(under.capTokens, 400);
+  assert.equal(under.released, 360);
+  assert.equal(under.reached, true);
+  assert.equal(under.overCap, false);
+
+  // 不传 capTokens 时退回 surface 口径：720 × 0.4 = 288，360 才超限。
+  const fallback = planAutoTrim(inventory, 0, {
+    targetTokens: 170,
+    maxReleaseRatio: 0.4,
+    allowPartial: true,
+  });
+  assert.equal(fallback.capTokens, 288);
+  assert.equal(fallback.overCap, true);
+  assert.equal(fallback.released, 360);
+});
+
+test('overCapPolicy skip 时不裁，默认 trim 仍然裁', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-compactor-overcap-'));
+  t.after(() => {
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 清理失败不掩盖测试 */ }
+  });
+  const { ctx, registered } = makeHarness(root, { tokensPerNode: 500, contextWindow: 1000 });
+
+  const skipped = buildSession(2);
+  const before = [...skipped.surface.nodes];
+  const skipSettings = autoTrimSettings({ autoTrimOverCapPolicy: 'skip' });
+  const skipResult = await maybeAutoTrim(ctx, root, skipped, skipSettings, new Map());
+  assert.equal(skipResult, null, 'skip 策略下 overCap 不裁');
+  assert.deepEqual([...skipped.surface.nodes], before);
+  const inspect = await registered.get('context_inspect').execute({}, { agent: { session: skipped } });
+  assert.match(inspect.report, /skip/);
+
+  const trimmed = buildSession(2);
+  const trimSettings = autoTrimSettings({});
+  const trimResult = await maybeAutoTrim(ctx, root, trimmed, trimSettings, new Map());
+  assert.ok(trimResult, '默认 trim 策略仍然动');
+  assert.equal(trimResult.count, 1, 'overCap 只裁第一个平衡节点');
+  const replacement = trimmed.events
+    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
+    .at(-1);
+  assert.ok(replacement, 'overCap 也留下替身消息');
+});
+
 // ---------------------------------------------------------------------------
 // 端到端：maybeAutoTrim + context_inspect 的存档统计行
 // ---------------------------------------------------------------------------
