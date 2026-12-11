@@ -361,11 +361,63 @@ test('buildDigest picks goal, tools, files and open items', () => {
   };
 
   const digest = buildDigest(inventory, 1, 3);
-  assert.match(digest, /任务目标：给 shadow 加保留策略/);
-  assert.match(digest, /工具调用：bash×1/);
-  assert.match(digest, /涉及文件：.*index\.js/);
-  assert.match(digest, /未完成：TODO 还要补 clean 命令/);
-  assert.ok(digest.length <= 1200);
+  for (const heading of ['任务目标', '用户的关键要求/约束', '已完成', '当前进度', '未完成', '涉及文件']) {
+    assert.match(digest, new RegExp(`^## ${heading.replace('/', '\\/')}$`, 'm'), `缺少「${heading}」段`);
+  }
+  assert.match(digest, /## 任务目标\n给 shadow 加保留策略/);
+  assert.match(digest, /## 已完成\n[\s\S]*工具调用：bash×1/);
+  assert.match(digest, /## 未完成\nTODO 还要补 clean 命令/);
+  assert.match(digest, /## 涉及文件\n.*index\.js/);
+  assert.match(digest, /## 用户的关键要求\/约束\n（未记录）/, '没有约束词时写「未记录」而不是留空');
+  assert.ok(digest.length <= 3000);
+  assert.doesNotMatch(digest, /automatically generated/i);
+});
+
+test('buildDigest 抽得出约束、已完成和当前进度', () => {
+  const user = (text) => ({ type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] } });
+  const assistant = (text) => ({ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } });
+  const system = { type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } } };
+
+  const inventory = {
+    totalTokens: 400,
+    events: [
+      system,
+      user('把索引改成按会话分片，不要动 context_trim 的参数。'),
+      assistant('索引已经改好，测试跑通。'),
+      user('还剩 clean 命令没做。'),
+    ],
+    items: [
+      { index: 1, role: 'system', isReplacement: false, preview: 'sys' },
+      { index: 2, role: 'user', isReplacement: false, preview: '把索引改成按会话分片' },
+      { index: 3, role: 'assistant', isReplacement: false, preview: '索引已经改好' },
+      { index: 4, role: 'user', isReplacement: false, preview: '还剩 clean 命令没做' },
+    ],
+  };
+
+  const digest = buildDigest(inventory, 1, 3);
+  assert.match(digest, /## 用户的关键要求\/约束\n[^\n]*不要动 context_trim 的参数/, '约束段要抓到「不要」那句');
+  assert.match(digest, /## 已完成\n[^\n]*测试跑通/, '已完成段要抓到「跑通」');
+  assert.match(digest, /## 当前进度\n[^\n]*还剩 clean 命令没做/, '当前进度取最后一条用户诉求');
+  assert.match(digest, /## 未完成\n还剩 clean 命令没做/);
+  assert.ok(digest.length <= 3000);
+});
+
+test('任务目标的句子不在约束段重复出现', () => {
+  const system = { type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } } };
+  const userEvent = (text) => ({ type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] } });
+  const inventory = {
+    totalTokens: 200,
+    events: [system, userEvent('加摘要：任务目标、约束、进度都要有。摘要必须规则抽取。'), userEvent('压缩目标改成 25%。')],
+    items: [
+      { index: 1, role: 'system', isReplacement: false, preview: 'sys' },
+      { index: 2, role: 'user', isReplacement: false, preview: '加摘要' },
+      { index: 3, role: 'user', isReplacement: false, preview: '压缩目标' },
+    ],
+  };
+  const digest = buildDigest(inventory, 1, 2);
+  const constraintSection = digest.split('## 用户的关键要求/约束')[1].split('## 已完成')[0];
+  assert.doesNotMatch(constraintSection, /任务目标、约束、进度都要有/, '目标句不该在约束段复读');
+  assert.match(constraintSection, /摘要必须规则抽取/, '真正的约束要留住');
 });
 
 test('buildDigest returns an empty string when there is nothing to say', () => {

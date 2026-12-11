@@ -124,22 +124,29 @@ test('旧口径调用点仍然只拿到 startIdx/endIdx 两个键', () => {
 test('autoTrimSettings 给出目标与上限的默认值', () => {
   const defaults = autoTrimSettings({});
   assert.equal(defaults.threshold, 0.7);
-  assert.equal(defaults.target, 0.6);
-  assert.equal(defaults.releaseCap, 0.4);
+  assert.equal(defaults.target, 0.25, '默认压到窗口的 25%');
+  assert.equal(defaults.releaseCap, 0.6, '要能从 70% 释放 45 个点，上限必须高于它');
   assert.equal(defaults.targetClamped, false);
 
   assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0.6 }).target, 0.6);
   assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0.9 }).target, 0.65, '高于触发线时夹到 threshold-0.05');
-  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0 }).target, 0.6);
+  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0 }).target, 0.25, '非法值回退默认');
 
   assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 0.2 }).releaseCap, 0.2);
-  assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 0 }).releaseCap, 0.4, '0 当非法，回退默认');
-  assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 3 }).releaseCap, 0.4);
+  assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 0 }).releaseCap, 0.6, '0 当非法，回退默认');
+  assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 3 }).releaseCap, 0.6);
 });
 
-test('默认目标线也参与夹取：threshold 0.50 时目标 0.45，不再高于触发线', () => {
-  const settings = autoTrimSettings({ autoTrimThreshold: 0.5 });
-  assert.equal(settings.threshold, 0.5);
+test('默认目标线也参与夹取：threshold 0.20 时目标夹到 0.15', () => {
+  const settings = autoTrimSettings({ autoTrimThreshold: 0.2 });
+  assert.equal(settings.threshold, 0.2);
+  assert.equal(settings.target, 0.15);
+  assert.equal(settings.targetClamped, true);
+  assert.equal(settings.targetClampFrom, 0.25);
+});
+
+test('显式目标线高于触发线时同样被夹住', () => {
+  const settings = autoTrimSettings({ autoTrimThreshold: 0.5, autoTrimTargetRatio: 0.6 });
   assert.equal(settings.target, 0.45);
   assert.equal(settings.targetClamped, true);
   assert.equal(settings.targetClampFrom, 0.6);
@@ -201,9 +208,10 @@ test('overCapPolicy skip 时不裁，默认 trim 仍然裁', async (t) => {
   });
   const { ctx, registered } = makeHarness(root, { tokensPerNode: 500, contextWindow: 1000 });
 
+  // 上限压到 10%（100 tokens），单节点 500 必然超限，才能走到 overCap。
   const skipped = buildSession(2);
   const before = [...skipped.surface.nodes];
-  const skipSettings = autoTrimSettings({ autoTrimOverCapPolicy: 'skip' });
+  const skipSettings = autoTrimSettings({ autoTrimOverCapPolicy: 'skip', autoTrimReleaseRatio: 0.1 });
   const skipResult = await maybeAutoTrim(ctx, root, skipped, skipSettings, new Map());
   assert.equal(skipResult, null, 'skip 策略下 overCap 不裁');
   assert.deepEqual([...skipped.surface.nodes], before);
@@ -211,7 +219,7 @@ test('overCapPolicy skip 时不裁，默认 trim 仍然裁', async (t) => {
   assert.match(inspect.report, /skip/);
 
   const trimmed = buildSession(2);
-  const trimSettings = autoTrimSettings({});
+  const trimSettings = autoTrimSettings({ autoTrimReleaseRatio: 0.1 });
   const trimResult = await maybeAutoTrim(ctx, root, trimmed, trimSettings, new Map());
   assert.ok(trimResult, '默认 trim 策略仍然动');
   assert.equal(trimResult.count, 1, 'overCap 只裁第一个平衡节点');
@@ -261,9 +269,11 @@ function buildSession(extraTurns = 6) {
     message: { id: 'sys', role: 'system', content: [{ type: 'text', text: 'system prompt' }], source: { kind: 'system-prompt' } },
   }, { surfaceOp: 'append' });
   session.append('turn/start', { turn: 1 });
-  session.append('user/message', { message: { id: 'u0', role: 'user', content: [{ type: 'text', text: '最初的需求' }] } }, { surfaceOp: 'append' });
+  // 真实宿主里 user/message 的 data 就是消息本体，不再套一层 message。
+  const userBody = (id, text) => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } });
+  session.append('user/message', userBody('u0', '最初的需求'), { surfaceOp: 'append' });
   for (let i = 1; i <= extraTurns; i += 1) {
-    session.append('user/message', { message: { id: `u${i}`, role: 'user', content: [{ type: 'text', text: `第 ${i} 问` }] } }, { surfaceOp: 'append' });
+    session.append('user/message', userBody(`u${i}`, `第 ${i} 问`), { surfaceOp: 'append' });
   }
   session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
   return session;
@@ -302,13 +312,29 @@ test('端到端：按目标线裁剪，并把存档统计写进 context_inspect'
   const result = await maybeAutoTrim(ctx, root, session, settings, new Map());
 
   assert.ok(result, '应该动手了');
-  assert.equal(result.count, 2, '800 → 目标 600，要释放 200，两条 100 够用');
+  assert.equal(result.count, 6, '800 → 目标 250，要释放 550，六条 100 够用');
   // mock 里每条节点固定 100 tokens，替身消息也算一条 100；
-  // 真实环境替身只有几十 token。所以这里允许贴线（<=），不要求严格小于。
-  assert.ok(result.afterTokens / 1000 <= 0.7, '裁完回到触发线以下');
+  // 真实环境替身只有几百 token。所以这里按 <= 0.35 放宽。
+  assert.ok(result.afterTokens / 1000 <= 0.35, '裁完接近 25%，至少明显低于 35%');
 
   const inspect = await registered.get('context_inspect').execute({}, { agent: { session } });
   const report = inspect.report;
   assert.match(report, /压力 80\.0% → /);
   assert.match(report, /存档：当前会话 1 份 · 共 .+ · 策略上限 每会话 20 份 \/ 30 天 \/ 全局 256\.0 MB/);
+
+  // 替身消息要有六段，且不能出现官方摘要的字样。
+  const replacement = session.events
+    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
+    .at(-1);
+  const text = replacement.data.content[0].text;
+  for (const heading of ['任务目标', '用户的关键要求/约束', '已完成', '当前进度', '未完成', '涉及文件']) {
+    assert.match(text, new RegExp(`## ${heading.replace('/', '\\/')}`), `替身消息缺「${heading}」`);
+  }
+  assert.doesNotMatch(text, /automatically generated/i);
+
+  // shadow 的 md 里要有同一份摘要。
+  const cutId = result.cutId;
+  const md = fs.readFileSync(path.join(root, session.id, `${cutId}.md`), 'utf8');
+  assert.match(md, /## 摘要（规则生成，与替身消息一致）/);
+  assert.ok(md.includes('## 任务目标'), 'md 里也有六段摘要');
 });

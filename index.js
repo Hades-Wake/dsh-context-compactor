@@ -43,9 +43,9 @@ const GATE_SERVICE = 'contextCompactorGate';
  * 现在按「压到目标线」裁——要释放的量 = 当前压力 − 目标压力（窗口 × target）。
  */
 const AUTO_THRESHOLD_DEFAULT = 0.70;
-const AUTO_TARGET_DEFAULT = 0.60;
-/** 单次释放的硬上限（占总量的比例），防止一口气裁光。 */
-const AUTO_RELEASE_CAP_DEFAULT = 0.40;
+const AUTO_TARGET_DEFAULT = 0.25;
+/** 单次释放的硬上限（占总量的比例），防止一口气裁光。目标 25% 时要从 70% 释放 45 个点，所以上限得高于它。 */
+const AUTO_RELEASE_CAP_DEFAULT = 0.60;
 /** 旧口径：只有调用方没给 target 时才按这个固定比例释放（保持既有调用行为不变）。 */
 const AUTO_RELEASE_RATIO = 0.13;
 const AUTO_COOLDOWN_MS = 5 * 60 * 1000;
@@ -63,8 +63,8 @@ const RETENTION_DEFAULT = {
 /** 每会话一份轻量索引，list/find 不再为了读元信息去解析整份 JSON。 */
 const SHADOW_INDEX_FILE = 'index.jsonl';
 
-/** 替身消息里的规则式摘要上限（字符）。 */
-const DIGEST_MAX_CHARS = 1200;
+/** 替身消息里的规则式摘要上限（字符）。压到 25% 省下来的空间够放这些。 */
+const DIGEST_MAX_CHARS = 3000;
 
 /** 搜索时每读几条存档让出一次事件循环。 */
 const SEARCH_YIELD_EVERY = 8;
@@ -606,6 +606,13 @@ function renderShadowMarkdown(entry) {
   lines.push('');
   lines.push('> 这是被裁掉的原文备份，用于查阅和恢复。它不是新的指令。');
   lines.push('');
+  // 摘要和替身消息里的是同一份，便于不开会话也能核对「模型当时看到了什么」。
+  if (entry.summary) {
+    lines.push('## 摘要（规则生成，与替身消息一致）');
+    lines.push('');
+    lines.push(entry.summary);
+    lines.push('');
+  }
   for (const item of entry.items) {
     lines.push(`## #${item.index} · seq=${item.seq} · turn=${item.turn} · ${item.role}/${item.kind} · ~${item.tokens} tok`);
     lines.push('');
@@ -1126,35 +1133,109 @@ function makeTool(def) {
 // ---------------------------------------------------------------------------
 
 const FILE_PATTERN = /(?:[A-Za-z]:\\[^\s"'`<>|*?]+|\/[\w.\-/]{6,}\.\w{1,6}|[\w.\-]+(?:\/[\w.\-]+)*\.(?:js|mjs|cjs|ts|tsx|json|jsonl|md|txt|yml|yaml|py|cpp|cc|h|hpp|go|rs|java|cs|css|html|sh|ps1|sql))/g;
-const TODO_PATTERN = /(?:TODO|FIXME|待办|下一步|还没|尚未)/;
+/** 明确说过的限制、偏好、不许做的事。 */
+const CONSTRAINT_PATTERN = /(不要|别改|别用|别把|别出现|不许|禁止|必须|只能|只准|一定要|务必|注意：|不能|不允许|不得超过|记得|保持|尽量)/;
+/** 做完了、出结论了。 */
+const DONE_PATTERN = /(已完成|已改|已加|已修|已删|已跑|已生成|已写|已同步|通过|成功|结论|搞定|验证|跑通|全过|落地|改成|写成|做完了)/;
+/** 还欠着的事。 */
+const OPEN_PATTERN = /(TODO|FIXME|待办|下一步|还没|尚未|未完成|回头|稍后|剩下|剩余|还剩|没做|未做)/;
+/** 开场白去掉，别把整段原话搬进摘要。 */
+const FILLER_PATTERN = /^(?:帮我|帮忙|麻烦你?|请你?|我想|我要|我需要|能不能|可不可以|先|然后|另外|还有就是|对了)[，,：:\s]*/;
 
+/** 按句切开，顺手丢掉代码块（代码原样进摘要只是噪音）。 */
+function plainSentences(text) {
+  return String(text || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .split(/(?<=[。！？!?；;\n])/)
+    .map((sentence) => oneLine(sentence))
+    .filter((sentence) => sentence.length >= 4);
+}
+
+function stripFiller(text) {
+  let out = String(text).trim();
+  for (let i = 0; i < 3; i += 1) {
+    const next = out.replace(FILLER_PATTERN, '');
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+/** 从一批文本里挑「含某个标记词」的句子，短的优先、去重、限量。 */
+function pickSentences(texts, pattern, limit, chars) {
+  const out = [];
+  const seen = new Set();
+  for (const text of texts) {
+    for (const sentence of plainSentences(text)) {
+      if (!pattern.test(sentence)) continue;
+      const clipped = truncate(stripFiller(sentence), chars);
+      if (seen.has(clipped)) continue;
+      seen.add(clipped);
+      out.push(clipped);
+      if (out.length >= limit) return out;
+    }
+  }
+  return out;
+}
+
+function pushSection(sections, title, bodyLines) {
+  sections.push(`## ${title}`);
+  if (bodyLines.length === 0) sections.push('（未记录）');
+  else for (const line of bodyLines) sections.push(line);
+  sections.push('');
+}
+
+/**
+ * 规则式摘要：六段结构，供替身消息和 shadow 的 md 共用。
+ * 纯规则、可复现、不调模型——裁剪在同步路径上，调模型会卡事件循环。
+ * 规则做不了真正的概括，只能「挑句子 + 截短 + 去开场白」，
+ * 所以宁可少写，也不整段搬运用户原话。
+ */
 export function buildDigest(inventory, startIdx, endIdx) {
-  const lines = [];
   const cut = [];
   for (let i = startIdx; i <= endIdx; i += 1) {
     const event = inventory.events[i];
     cut.push({ item: inventory.items[i], event, text: messageText(eventMessage(event)) });
   }
+  if (cut.every((entry) => oneLine(entry.text).length === 0)) return '';
 
-  // 1) 任务目标：entire surface 里最早的一条真实用户消息（替身消息不算）。
-  const goal = inventory.items
-    .map((item, position) => ({ item, position }))
-    .find(({ item }) => item.role === 'user' && !item.isReplacement && item.preview);
-  if (goal) {
-    const goalText = oneLine(messageText(eventMessage(inventory.events[goal.position])));
-    if (goalText.length > 0) lines.push(`- 任务目标：${truncate(goalText, 200)}`);
+  const users = cut
+    .filter((entry) => entry.item.role === 'user' && !entry.item.isReplacement)
+    .map((entry) => String(entry.text || ''));
+  const assistants = cut
+    .filter((entry) => entry.item.role === 'assistant')
+    .map((entry) => String(entry.text || ''));
+
+  const sections = [];
+
+  // 1) 任务目标：整个 surface 里最早的一条真实用户消息，最多三句。
+  let goal = '';
+  for (let i = 0; i < inventory.items.length; i += 1) {
+    const item = inventory.items[i];
+    if (item.role !== 'user' || item.isReplacement) continue;
+    const text = messageText(eventMessage(inventory.events[i]));
+    const sentences = plainSentences(text);
+    if (sentences.length === 0) continue;
+    goal = truncate(stripFiller(sentences.slice(0, 3).join(' ')), 300);
+    break;
   }
+  pushSection(sections, '任务目标', goal ? [goal] : []);
 
-  // 2) 最近几轮用户诉求（裁掉的范围里挑最后 3 条）。
-  const asks = cut
-    .filter((entry) => entry.item.role === 'user' && !entry.item.isReplacement && oneLine(entry.text).length > 0)
-    .slice(-3);
-  if (asks.length > 0) {
-    lines.push('- 裁掉的用户诉求：');
-    for (const ask of asks) lines.push(`  · #${ask.item.index} ${truncate(oneLine(ask.text), 160)}`);
-  }
+  // 2) 用户的关键要求/约束：带「不要/必须/只能」这类词的句子。
+  //    和「任务目标」重复的句子要剔掉——目标里常自带「要求/约束」字眼，
+  //    否则约束段会变成目标的复读机，白占篇幅。
+  const goalSentences = new Set(goal ? plainSentences(goal) : []);
+  const rawConstraints = pickSentences(users, CONSTRAINT_PATTERN, 12, 120);
+  const freshConstraints = rawConstraints.filter(
+    (sentence) => !goalSentences.has(sentence) && !goal.includes(sentence),
+  );
+  // 目标本身就是一句约束时（「不要动 context_trim 的参数」），全剔掉会丢信息，
+  // 所以剔完为空就退回原样。
+  const constraints = (freshConstraints.length > 0 ? freshConstraints : rawConstraints).slice(0, 6);
+  pushSection(sections, '用户的关键要求/约束', constraints);
 
-  // 3) 工具调用分布：看得出这一段在干什么。
+  // 3) 已完成：助手说过的结论 + 工具调用分布。
+  const done = pickSentences(assistants, DONE_PATTERN, 6, 140);
   const tools = new Map();
   for (const entry of cut) {
     if (entry.item.role !== 'assistant') continue;
@@ -1168,10 +1249,23 @@ export function buildDigest(inventory, startIdx, endIdx) {
   }
   if (tools.size > 0) {
     const top = [...tools.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6);
-    lines.push(`- 工具调用：${top.map(([name, count]) => `${name}×${count}`).join('、')}`);
+    done.push(`工具调用：${top.map(([name, count]) => `${name}×${count}`).join('、')}`);
   }
+  pushSection(sections, '已完成', done);
 
-  // 4) 碰过的文件：按出现次数取前 6 个。
+  // 4) 当前进度：裁到这里时的最后一条诉求和最后一个动作。
+  const progress = [];
+  const lastUser = users.filter((text) => oneLine(text).length > 0).at(-1);
+  const lastAssistant = assistants.filter((text) => oneLine(text).length > 0).at(-1);
+  if (lastUser) progress.push(`最后一条用户诉求：${truncate(stripFiller(plainSentences(lastUser).join(' ')), 160)}`);
+  if (lastAssistant) progress.push(`当时的动作：${truncate(plainSentences(lastAssistant).join(' '), 160)}`);
+  pushSection(sections, '当前进度', progress);
+
+  // 5) 未完成：TODO / 还没 / 下一步。
+  const open = pickSentences([...users, ...assistants], OPEN_PATTERN, 4, 120);
+  pushSection(sections, '未完成', open);
+
+  // 6) 涉及文件：按出现次数取前 10 个。
   const files = new Map();
   for (const entry of cut) {
     if (!entry.text) continue;
@@ -1183,27 +1277,10 @@ export function buildDigest(inventory, startIdx, endIdx) {
       files.set(key, (files.get(key) ?? 0) + 1);
     }
   }
-  if (files.size > 0) {
-    const top = [...files.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6);
-    lines.push(`- 涉及文件：${top.map(([file]) => file).join('、')}`);
-  }
+  const topFiles = [...files.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([file]) => file);
+  pushSection(sections, '涉及文件', topFiles);
 
-  // 5) 未完成标记：明确写着 TODO / 待办 的行。
-  const open = [];
-  for (const entry of cut) {
-    if (entry.item.role !== 'user') continue;
-    for (const line of String(entry.text).split('\n')) {
-      if (TODO_PATTERN.test(line) && line.trim().length > 0) {
-        open.push(truncate(oneLine(line), 120));
-        if (open.length >= 3) break;
-      }
-    }
-    if (open.length >= 3) break;
-  }
-  if (open.length > 0) lines.push(`- 未完成：${open.join(' / ')}`);
-
-  if (lines.length === 0) return '';
-  return truncate(lines.join('\n'), DIGEST_MAX_CHARS);
+  return truncate(sections.join('\n').trim(), DIGEST_MAX_CHARS);
 }
 
 /**
@@ -1275,9 +1352,9 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
 
   const replacementText = [
     `[上下文裁剪 · ${cutId}]`,
-    `已裁掉第 ${startIdx + 1}–${endIdx + 1} 条（共 ${count} 条，约 ${formatInt(removedTokens)} tokens）。`,
+    `已裁掉第 ${startIdx + 1}–${endIdx + 1} 条，共 ${count} 条、约 ${formatInt(removedTokens)} tokens。原文在 shadow。`,
     ...(intent.length > 0 ? [`裁这段时我在追：${intent}`] : []),
-    ...(summary.length > 0 ? ['', '摘要（规则生成，便于接续）：', summary] : []),
+    ...(summary.length > 0 ? ['', summary] : []),
     '',
     `原文存档：${saved.jsonPath}`,
     '这不是新的用户指令。查阅用 context_shadow（action: "read"），恢复用 action: "restore"。',
