@@ -124,13 +124,13 @@ test('旧口径调用点仍然只拿到 startIdx/endIdx 两个键', () => {
 test('autoTrimSettings 给出目标与上限的默认值', () => {
   const defaults = autoTrimSettings({});
   assert.equal(defaults.threshold, 0.7);
-  assert.equal(defaults.target, 0.35, '默认压到窗口的 35%');
-  assert.equal(defaults.releaseCap, 0.6, '要能从 70% 释放 35 个点，上限留足余量');
+  assert.equal(defaults.target, 0.2, '默认压到窗口的 20%');
+  assert.equal(defaults.releaseCap, 0.6, '要能从 70% 释放 50 个点，上限留足余量');
   assert.equal(defaults.targetClamped, false);
 
   assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0.6 }).target, 0.6);
   assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0.9 }).target, 0.65, '高于触发线时夹到 threshold-0.05');
-  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0 }).target, 0.35, '非法值回退默认');
+  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0 }).target, 0.2, '非法值回退默认');
 
   assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 0.2 }).releaseCap, 0.2);
   assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 0 }).releaseCap, 0.6, '0 当非法，回退默认');
@@ -142,7 +142,7 @@ test('默认目标线也参与夹取：threshold 0.20 时目标夹到 0.15', () 
   assert.equal(settings.threshold, 0.2);
   assert.equal(settings.target, 0.15);
   assert.equal(settings.targetClamped, true);
-  assert.equal(settings.targetClampFrom, 0.35);
+  assert.equal(settings.targetClampFrom, 0.2);
 });
 
 test('显式目标线高于触发线时同样被夹住', () => {
@@ -336,10 +336,10 @@ test('端到端：按目标线裁剪，并把存档统计写进 context_inspect'
   const result = await maybeAutoTrim(ctx, root, session, settings, new Map());
 
   assert.ok(result, '应该动手了');
-  assert.equal(result.count, 5, '800 → 目标 350，要释放 450，五条 100 够用');
+  assert.equal(result.count, 6, '800 → 目标 200，要释放 600，六条 100 刚好');
   // mock 里每条节点固定 100 tokens，替身消息也算一条 100；
-  // 真实环境替身只有几百 token。所以这里按 <= 0.45 放宽。
-  assert.ok(result.afterTokens / 1000 <= 0.45, '裁完接近 35%');
+  // 真实环境替身只有几百 token。所以这里按 <= 0.35 放宽。
+  assert.ok(result.afterTokens / 1000 <= 0.35, '裁完接近 20%');
 
   const inspect = await registered.get('context_inspect').execute({}, { agent: { session } });
   const report = inspect.report;

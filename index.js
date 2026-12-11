@@ -43,8 +43,8 @@ const GATE_SERVICE = 'contextCompactorGate';
  * 现在按「压到目标线」裁——要释放的量 = 当前压力 − 目标压力（窗口 × target）。
  */
 const AUTO_THRESHOLD_DEFAULT = 0.70;
-const AUTO_TARGET_DEFAULT = 0.35;
-/** 单次释放的硬上限（占总量的比例），防止一口气裁光。目标 35% 时要释放 35 个点，上限 0.60 留足余量。 */
+const AUTO_TARGET_DEFAULT = 0.20;
+/** 单次释放的硬上限（占总量的比例），防止一口气裁光。目标 20% 时要释放 50 个点，上限 0.60 留足余量。 */
 const AUTO_RELEASE_CAP_DEFAULT = 0.60;
 /** 旧口径：只有调用方没给 target 时才按这个固定比例释放（保持既有调用行为不变）。 */
 const AUTO_RELEASE_RATIO = 0.13;
