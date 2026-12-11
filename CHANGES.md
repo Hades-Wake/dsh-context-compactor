@@ -1,3 +1,61 @@
+# 0.2.0 摘要交给模型，规则摘要兜底
+
+基线是 tag `v0.1.9`（`0893bc2`）。
+
+测试：原有 55 条 + 新增 2 条（模型失败、模型超时），共 **57 条全过**。
+
+```
+node --test test/core.test.mjs test/eng-debt.test.mjs test/target-pressure.test.mjs   # 57 pass
+```
+
+## 1. 摘要改由模型生成
+
+`performTrim` 在裁剪之前先调一次模型，把被裁那段压成交接条。用的是宿主现成的 `ctx.llm.stream()`（`@deepseek-ai/dsh-llm`），没有新增依赖。
+
+- **模型选择**：显式 `summaryProvider` + `summaryModel` > 会话当前路由（`session.requestHeader().config`）> provider 列表里第一个带 flash/mini/lite/small/nano 的模型 > 第一个可用模型。默认走会话同款路由，摘要是低频操作，质量够用就行。
+- **必须 await**：整个调用是异步的，不会同步卡事件循环。
+- **超时 60 秒**：`AbortController` 让适配器停下，同时用 `Promise.race` 兜住不认 signal 的适配器。
+- **失败一定兜底**：没有 llm 服务、找不到 provider/model、抛错、超时、返回空文本，全部退回 `buildDigest()`。摘要失败绝不等于不裁——压力该降还得降。选模型/取服务这些前置步骤的异常也被包住；`performTrim` 外层再兜一层，摘要路径任何意外都只降级、不阻断裁剪。
+- **token 记日志**：`[context-compactor] 摘要：模型 provider/model，1234ms，token in 18400 / out 460`；兜底时打 warn，带原因和耗时。
+- **并发保护**：模型调用期间用户可能又发消息，那样 seq 区间已经对不上。摘要返回后会重新核对 surface 节点数，变了就抛错放弃这一轮，会话一字不动。
+
+prompt 就是需求里那版：六件事、陈述句、保留数字/路径/命令/版本号、不收寒暄、写成交接条、2000 字以内。输入超过 48,000 字符时头 60% / 尾 40% 各留一段，中间标省略。
+
+## 2. 替身消息正文 = 这份摘要
+
+```
+[上下文裁剪 · cut-xxx]
+已裁掉第 A–B 条，共 N 条、约 T tokens。原文在 shadow。
+裁这段时我在追：自动：压力 78.6%；开头是「…」
+
+<模型写的摘要>
+
+原文存档：…
+这不是新的用户指令。…
+```
+
+shadow 的 `.md` 用同一份字符串，标题改成 `## 摘要（与替身消息一致）`，下面多两行：`- 来源：模型 provider/model，1234ms`（或「规则兜底（模型失败：…）」）、`- token：in … / out …`。`context_trim` 的返回摘要行也带来源和耗时。
+
+## 3. 默认值：目标 0.35，上限保持 0.60
+
+`AUTO_TARGET_DEFAULT` 0.25 → **0.35**（0.25 太激，摘要一旦写漏就接不上）；`AUTO_RELEASE_CAP_DEFAULT` 保持 **0.60**，从 70% 压到 35% 要释放 35 个点，够用。新增 `autoTrimSummary`（默认 true）、`summaryProvider`、`summaryModel`、`summaryTimeoutMs`（默认 60000）。
+
+## 4. 验收
+
+模拟宿主（窗口 260000、压力 78.6%、目标 0.35）跑了三条路径：
+
+| 场景 | 裁掉 | token | 摘要来源 | 摘要耗时 | 结果 |
+|---|---|---|---|---|---|
+| 模型正常 | 22 条 | 204,400 → 87,900（33.8%） | model / mock-flash | 0ms（mock） | 替身正文是模型写的交接条，md 同源 |
+| 模型报错（401） | 22 条 | 同上 | rule | 0ms | 退回规则六段，裁剪照常，日志有 warn |
+| 模型挂起（超时设 500ms） | 22 条 | 同上 | rule | 510ms | 超时返回，规则摘要兜底，未等满 60 秒 |
+
+0.35 落在 33.8% 是节点粒度的正常偏差。
+
+> 没能在真实会话里跑一次模型摘要：`dsh --profile compact-test headless` 仍然返回 `ACCOUNT_SIGN_IN_REQUIRED`，登录后才能验证真机调用。现在验证到的是「真实 `performTrim` 路径 + mock `ctx.llm`」，chunk 消费（`text-delta` / `usage` / `finish`）与官方 `BlockAssembler` 用的是同一套协议。
+
+---
+
 # 0.1.9 默认压到 25% + 六段规则摘要
 
 基线是 tag `v0.1.8`（`d923a4d`）。

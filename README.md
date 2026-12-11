@@ -45,11 +45,11 @@ dsh plugin --profile <profile> add <解压出来的目录>
 
 2. **改的是宿主私有接口**。`internal/config` 全局钩子、往四个预设行插 `inject`，都不是稳定 API。DSH 升级后可能失效，而失效的表现正好是第 1 条。
 
-3. **阈值和目标都按「窗口」算，但依赖 DSH 的计量**。0.1.6 起不再按 surface 的固定比例释放：过线后要释放的量 = 当前压力 − 目标压力（窗口 × `autoTrimTargetRatio`，默认 0.25），并受 `autoTrimReleaseRatio`（单次释放上限，默认 0.60）约束。0.1.9 把默认目标从 0.60 改到 0.25：0.60 压完还剩六成，等于没怎么压。上限跟着抬到 0.60——从 70% 压到 25% 要释放 45 个点，40% 的上限会把目标截断。0.1.7 起目标线会被夹到 `[0.01, threshold − 0.05]`，默认值也参与夹取；单次释放按节点粒度生效，最多超出单条节点的大小（标 `overCap`）。压力来自 `pressureTokens / 窗口`，与 DSH 压力表同源；`released` 仍按 surface 的 `items[].tokens` 累加，和 `pressureTokens` 不是同一来源——实测两者基本相等（299,271 vs 298,844），若哪天 DSH 改了 surface 估算方式，`reached` 会先歪，届时应以压力为准。DSH 若改了 token 计量方式，这个关系要重新量。
+3. **阈值和目标都按「窗口」算，但依赖 DSH 的计量**。0.1.6 起不再按 surface 的固定比例释放：过线后要释放的量 = 当前压力 − 目标压力（窗口 × `autoTrimTargetRatio`，默认 0.35），并受 `autoTrimReleaseRatio`（单次释放上限，默认 0.60）约束。0.2.0 把默认目标改到 0.35：0.60 压完还剩六成，等于没怎么压；0.25 又太激，摘要一旦写漏就接不上，先按 0.35 试。上限是 0.60，从 70% 压到 35% 要释放 35 个点，留足余量。0.1.7 起目标线会被夹到 `[0.01, threshold − 0.05]`，默认值也参与夹取；单次释放按节点粒度生效，最多超出单条节点的大小（标 `overCap`）。压力来自 `pressureTokens / 窗口`，与 DSH 压力表同源；`released` 仍按 surface 的 `items[].tokens` 累加，和 `pressureTokens` 不是同一来源——实测两者基本相等（299,271 vs 298,844），若哪天 DSH 改了 surface 估算方式，`reached` 会先歪，届时应以压力为准。DSH 若改了 token 计量方式，这个关系要重新量。
 
 4. **存档是明文**。`<DSH_HOME>/context-compactor/shadow/<sessionId>/` 下是完整原文，包含工具输出里的文件内容、日志，可能包含密钥。0.1.5 起有保留策略和 `context_shadow { action: "clean" }`，但**默认会自动删**（见第 8 条）；明文本身没有加密。
 
-5. **裁剪带的是规则摘要，不是模型摘要**。0.1.5 起替身消息会带一段规则生成的摘要，0.1.9 起固定六段：任务目标 / 用户的关键要求·约束 / 已完成 / 当前进度 / 未完成 / 涉及文件，同一份文本也写进 shadow 的 `.md`。摘要上限 3000 字符，规则是「挑句子 + 截短 + 去开场白」，不调模型（裁剪在同步路径上，调模型会阻塞事件循环），也不整段搬用户原话。摘要会计入裁剪后的上下文（3000 字符约 750 tokens）：8k 级小窗口上实际压力会比目标高一点，这是故意的——不在 `wantTokens` 里预扣，否则为了凑目标还要多裁内容。0.1.6 起可以用 `autoTrimKeepHead` 把开头几条原样留住。规则摘要不等于理解：长任务被裁多次之后，早期细节该丢还是会丢。
+5. **摘要由模型生成，规则摘要只做兜底**。0.2.0 起裁剪前先调一次模型（`ctx.llm.stream`），把被裁那段压成交接条：任务目标 / 关键约束 / 已完成 / 当前进度 / 未完成 / 涉及文件，替身消息正文就是这份摘要，同一份也写进 shadow 的 `.md`。模型调用是异步的，60 秒超时，失败、超时、没有 llm 服务都退回 `buildDigest` 的规则六段——**摘要失败不会导致不裁**。规则摘要上限 3000 字符；模型摘要按同一上限截断。每次调用的耗时和 token（in/out）都记日志。摘要会计入裁剪后的上下文（3000 字符约 750 tokens），8k 级小窗口上实际压力会比目标高一点；不在 `wantTokens` 里预扣，否则为了凑目标还要多裁内容。
 
 6. **`context_shadow` 的 `session` 参数**：0.1.2 及以前直接进 `path.join`，传 `../` 能穿出 shadow 目录。0.1.3 加了白名单和绝对路径校验。
 
@@ -133,21 +133,25 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
     autoTrimEnabled: true             # 可选，默认 true
     takeOverOfficialAuto: true        # 可选；不写时跟随 autoTrimEnabled（手动模式默认不接管）
     autoTrimThreshold: 0.70           # 可选，默认 0.70，触发线
-    autoTrimTargetRatio: 0.25         # 可选，默认 0.25，一次裁到这条线；会被夹到 threshold − 0.05 以下
+    autoTrimTargetRatio: 0.35         # 可选，默认 0.35，一次裁到这条线；会被夹到 threshold − 0.05 以下
     autoTrimReleaseRatio: 0.60        # 可选，默认 0.60，单次释放上限（老版本是固定释放比例）
     autoTrimOverCapPolicy: "trim"     # 可选，trim | skip；单节点超上限时裁还是跳过，默认 trim
     autoTrimKeepHead: 0               # 可选，默认 0，原样保留开头 N 条
     crossSessionAccess: "off"         # 可选，off | read | all，默认 off
-    digest: true                      # 可选，默认 true，替身消息带规则摘要
+    digest: true                      # 可选，默认 true，替身消息带摘要
+    autoTrimSummary: true             # 可选，默认 true，摘要交给模型写；false 则只用规则摘要
+    summaryProvider: ""               # 可选，留空则用会话当前路由里的 provider
+    summaryModel: ""                  # 可选，留空则优先挑 flash/mini/lite 这类便宜模型
+    summaryTimeoutMs: 60000           # 可选，模型摘要超时，默认 60 秒；超时退回规则摘要
     retention:                        # 可选，存档保留策略，0 = 该项不限
       maxPerSession: 20
       maxAgeDays: 30
       maxTotalBytes: 268435456
 ```
 
-`autoTrimThreshold` 是压力比例（prompt 侧 `contextPressure().pressureTokens` / 上下文窗口，和 DSH 自己的压力表同源；**不是** surface 消息量）。到线后从 `#2`（或 `autoTrimKeepHead` 之后）开始，找第一个配对平衡、累计释放 ≥「当前压力 − 窗口 × `autoTrimTargetRatio`」且不超过单次上限的断点裁掉。没有这样的断点时：若存在不超上限的平衡断点，取最后一个并记「未达目标（上限截断）」；若最小断点本身就超上限，只裁这一个节点并记「超出上限」（节点粒度下不能把一条消息切一半）。目标线会被夹到低于触发线（`threshold − 0.05`），默认 0.25 也参与夹取。同一会话两次自动裁剪至少隔 5 分钟。
+`autoTrimThreshold` 是压力比例（prompt 侧 `contextPressure().pressureTokens` / 上下文窗口，和 DSH 自己的压力表同源；**不是** surface 消息量）。到线后从 `#2`（或 `autoTrimKeepHead` 之后）开始，找第一个配对平衡、累计释放 ≥「当前压力 − 窗口 × `autoTrimTargetRatio`」且不超过单次上限的断点裁掉。没有这样的断点时：若存在不超上限的平衡断点，取最后一个并记「未达目标（上限截断）」；若最小断点本身就超上限，只裁这一个节点并记「超出上限」（节点粒度下不能把一条消息切一半）。目标线会被夹到低于触发线（`threshold − 0.05`），默认 0.35 也参与夹取。同一会话两次自动裁剪至少隔 5 分钟。
 
-> 0.25 很激进：一次会裁掉一半以上，剩下全靠摘要接上，摘要质量不够就会明显变笨。想稳一点先写 `autoTrimTargetRatio: 0.35` 试几轮，觉得行再删掉这行走默认。
+> 0.35 已经算激进：一次裁掉两三成，剩下全靠摘要接上。摘要写得不好就会明显变笨，想稳一点先写 `autoTrimTargetRatio: 0.45` 试几轮。
 
 `crossSessionAccess` 控制 `context_shadow` 的 `session` 参数能看多远：`off`（默认）只允许当前会话，`read` 允许跨会话 `list` / `read` / `search` / `find_seq`，`all` 再允许 `clean all` 和跨会话 `clean`。`restore` 永远只允许当前会话——把别人的对话注入进来比读更危险。
 

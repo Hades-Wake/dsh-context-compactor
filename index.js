@@ -43,8 +43,8 @@ const GATE_SERVICE = 'contextCompactorGate';
  * 现在按「压到目标线」裁——要释放的量 = 当前压力 − 目标压力（窗口 × target）。
  */
 const AUTO_THRESHOLD_DEFAULT = 0.70;
-const AUTO_TARGET_DEFAULT = 0.25;
-/** 单次释放的硬上限（占总量的比例），防止一口气裁光。目标 25% 时要从 70% 释放 45 个点，所以上限得高于它。 */
+const AUTO_TARGET_DEFAULT = 0.35;
+/** 单次释放的硬上限（占总量的比例），防止一口气裁光。目标 35% 时要释放 35 个点，上限 0.60 留足余量。 */
 const AUTO_RELEASE_CAP_DEFAULT = 0.60;
 /** 旧口径：只有调用方没给 target 时才按这个固定比例释放（保持既有调用行为不变）。 */
 const AUTO_RELEASE_RATIO = 0.13;
@@ -63,8 +63,37 @@ const RETENTION_DEFAULT = {
 /** 每会话一份轻量索引，list/find 不再为了读元信息去解析整份 JSON。 */
 const SHADOW_INDEX_FILE = 'index.jsonl';
 
-/** 替身消息里的规则式摘要上限（字符）。压到 25% 省下来的空间够放这些。 */
+/** 替身消息里的规则式摘要上限（字符）。模型摘要也按这个截，保证替身消息不会失控。 */
 const DIGEST_MAX_CHARS = 3000;
+
+/**
+ * 模型摘要的约束。
+ * 裁剪是低频操作，但它在会话路径上：必须 await、必须有超时，
+ * 失败就用规则摘要兜底——不许因为摘要失败而不裁。
+ */
+const SUMMARY_TIMEOUT_MS = 60_000;
+const SUMMARY_MAX_TOKENS = 2000;
+/** 输入上限：几万 token 全塞给便宜模型既慢又贵，头尾各留一段就够。 */
+const SUMMARY_INPUT_MAX_CHARS = 48_000;
+
+const SUMMARY_PROMPT = [
+  '你在给一段即将被裁掉的对话写摘要。读者是同一个 AI 的下一次思考，它看不见原文，只能看见你写的这段。',
+  '',
+  '要写清这六件事，每件一到三句：',
+  '1. 任务目标：这段对话里用户最初要干什么',
+  '2. 关键约束：用户明确说过的限制、偏好、不许做的事',
+  '3. 已完成：做了哪些事、结论是什么',
+  '4. 当前进度：裁到这里时正在干什么、卡在哪',
+  '5. 未完成：明确提过还没做的',
+  '6. 涉及文件：路径列表，最多 10 条',
+  '',
+  '要求：',
+  '- 用陈述句，不用「用户说」「我做了」这种转述',
+  '- 保留具体的数字、路径、命令、版本号，不要概括成「一些配置」',
+  '- 不要收录寒暄、确认、语气词',
+  '- 不要写成总结报告，写成给同事的交接条',
+  '- 总长度 2000 字以内',
+].join('\n');
 
 /** 搜索时每读几条存档让出一次事件循环。 */
 const SEARCH_YIELD_EVERY = 8;
@@ -608,7 +637,18 @@ function renderShadowMarkdown(entry) {
   lines.push('');
   // 摘要和替身消息里的是同一份，便于不开会话也能核对「模型当时看到了什么」。
   if (entry.summary) {
-    lines.push('## 摘要（规则生成，与替身消息一致）');
+    const meta = entry.summaryMeta ?? {};
+    const origin = entry.summarySource === 'model'
+      ? `模型 ${meta.provider ?? '?'}/${meta.model ?? '?'}，${meta.ms ?? '?'}ms`
+      : entry.summarySource === 'rule'
+        ? (meta.fallback ? `规则兜底（模型失败：${meta.fallback}）` : '规则生成')
+        : '规则生成';
+    lines.push('## 摘要（与替身消息一致）');
+    lines.push('');
+    lines.push(`- 来源：${origin}`);
+    if (meta.usage && Number.isFinite(meta.usage.inputTokens)) {
+      lines.push(`- token：in ${meta.usage.inputTokens} / out ${meta.usage.outputTokens ?? '?'}`);
+    }
     lines.push('');
     lines.push(entry.summary);
     lines.push('');
@@ -1284,7 +1324,184 @@ export function buildDigest(inventory, startIdx, endIdx) {
 }
 
 /**
- * 裁剪一段 surface：先写 shadow，再替換 surface，最后 flush 并重新测量。
+ * 摘要输入裁剪：超长时段落中间会被截掉，头尾各留一部分。
+ * 头 60% 足够覆盖任务目标和约束（通常在开头），尾 40% 覆盖当前进度。
+ */
+function clipForSummary(text, maxChars = SUMMARY_INPUT_MAX_CHARS) {
+  const all = String(text || '');
+  if (all.length <= maxChars) return all;
+  const head = Math.floor(maxChars * 0.6);
+  const tail = Math.max(0, maxChars - head - 40);
+  return `${all.slice(0, head)}\n\n…（中间省略 ${all.length - head - tail} 字符）…\n\n${all.slice(all.length - tail)}`;
+}
+
+/** 便宜的摘要模型：显式配置 > 同 provider 的 flash/mini/lite > 会话当前路由 > 任意 provider 的便宜模型。 */
+function pickSummaryTarget(ctx, session, opts = {}) {
+  const explicitProvider = typeof opts.summaryProvider === 'string' ? opts.summaryProvider.trim() : '';
+  const explicitModel = typeof opts.summaryModel === 'string' ? opts.summaryModel.trim() : '';
+  if (explicitProvider.length > 0 && explicitModel.length > 0) {
+    return { provider: explicitProvider, model: explicitModel, source: 'config' };
+  }
+
+  const llmService = ctx?.llm ?? ctx?.get?.('llm') ?? null;
+  const providers = llmService?.listProviders?.() ?? [];
+  const cheap = /(flash|mini|lite|small|nano|cheap|fast)/i;
+  const modelIdsOf = (provider) => {
+    const models = Array.isArray(provider?.models) ? provider.models : [];
+    return models
+      .map((model) => (typeof model === 'string' ? model : model?.id))
+      .filter((modelId) => typeof modelId === 'string' && modelId.length > 0);
+  };
+
+  let routed = null;
+  try {
+    routed = session?.requestHeader?.()?.config ?? null;
+  } catch {
+    routed = null;
+  }
+  const routedProvider = typeof routed?.provider === 'string' ? routed.provider : '';
+
+  // 摘要是低频操作，质量够用就行：同一个 provider 里优先挑便宜、不开推理的型号。
+  if (routedProvider.length > 0) {
+    const entry = providers.find((provider) => provider?.id === routedProvider);
+    const cheapHere = modelIdsOf(entry).find((modelId) => cheap.test(modelId));
+    if (cheapHere) return { provider: routedProvider, model: cheapHere, source: 'session-cheap' };
+    // 这家没有便宜型号，就用会话当前用的那个；同 provider 比换一家更稳。
+    if (typeof routed?.model === 'string' && routed.model.length > 0) {
+      return { provider: routedProvider, model: routed.model, source: 'session' };
+    }
+  }
+
+  let first = null;
+  for (const provider of providers) {
+    const id = typeof provider?.id === 'string' ? provider.id : '';
+    if (id.length === 0) continue;
+    const ids = modelIdsOf(provider);
+    if (ids.length === 0) continue;
+    const chosen = ids.find((modelId) => cheap.test(modelId));
+    if (chosen) return { provider: id, model: chosen, source: 'auto-cheap' };
+    if (first === null) first = { provider: id, model: ids[0], source: 'auto-first' };
+  }
+  return first;
+}
+
+/**
+ * 调一次模型写摘要。永远不抛：失败/超时都返回 {ok:false}，由调用方退回规则摘要。
+ * 超时同时用 AbortController（让适配器停）和 Promise.race（防适配器不认 signal）。
+ */
+async function summarizeWithModel(ctx, session, text, opts = {}) {
+  const started = Date.now();
+  const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : SUMMARY_TIMEOUT_MS;
+  const timeoutText = timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)}s` : `${timeoutMs}ms`;
+  let llm = null;
+  try {
+    llm = ctx?.llm ?? ctx?.get?.('llm') ?? null;
+  } catch {
+    llm = null;
+  }
+  if (!llm || typeof llm.stream !== 'function') {
+    return { ok: false, reason: '宿主没有 llm 服务', ms: 0 };
+  }
+  let target = null;
+  try {
+    target = pickSummaryTarget(ctx, session, opts);
+  } catch {
+    target = null;
+  }
+  if (!target) {
+    return { ok: false, reason: '找不到可用的 provider/model', ms: 0 };
+  }
+
+  const controller = new AbortController();
+  let timer = null;
+  let timeoutReject = null;
+  const timeout = new Promise((_, reject) => {
+    timeoutReject = reject;
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`模型摘要超时（${timeoutText}）`));
+    }, timeoutMs);
+  });
+
+  const run = async () => {
+    let out = '';
+    let usage = null;
+    let finish = null;
+    const stream = llm.stream({
+      provider: target.provider,
+      model: target.model,
+      messages: [{
+        role: 'user',
+        content: [{ type: 'text', text: `${SUMMARY_PROMPT}\n\n---\n\n${clipForSummary(text)}` }],
+      }],
+      maxTokens: SUMMARY_MAX_TOKENS,
+      sessionId: session?.id,
+      purpose: 'compaction',
+      signal: controller.signal,
+    });
+    for await (const chunk of stream) {
+      if (chunk?.type === 'text-delta') out += chunk.text;
+      else if (chunk?.type === 'usage') usage = chunk.usage ?? usage;
+      else if (chunk?.type === 'finish') finish = chunk.reason ?? finish;
+    }
+    if (finish && (finish.kind === 'error' || finish.kind === 'aborted')) {
+      throw new Error(`模型摘要失败：${finish.failure?.message ?? finish.kind}`);
+    }
+    return { text: out.trim(), usage };
+  };
+
+  try {
+    const { text: out, usage } = await Promise.race([run(), timeout]);
+    const ms = Date.now() - started;
+    if (out.length === 0) {
+      return { ok: false, reason: '模型返回空摘要', ms, provider: target.provider, model: target.model };
+    }
+    return {
+      ok: true,
+      text: truncate(out, DIGEST_MAX_CHARS),
+      ms,
+      provider: target.provider,
+      model: target.model,
+      via: target.source,
+      usage: usage ?? null,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: error instanceof Error ? error.message : String(error),
+      ms: Date.now() - started,
+      provider: target.provider,
+      model: target.model,
+    };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    // 超时分支已经 abort；正常结束时也 abort 一次，确保适配器释放。
+    try {
+      controller.abort();
+    } catch {
+      /* abort 本身失败无关紧要 */
+    }
+    void timeoutReject;
+  }
+}
+
+/** 摘要用量写日志：模型名、耗时、输入/输出 token。 */
+function logSummaryResult(ctx, result) {
+  if (!result) return;
+  if (result.ok) {
+    const usage = result.usage ?? {};
+    const inTokens = Number.isFinite(usage.inputTokens) ? usage.inputTokens : '?';
+    const outTokens = Number.isFinite(usage.outputTokens) ? usage.outputTokens : '?';
+    ctx?.logger?.info?.(
+      `[context-compactor] 摘要：模型 ${result.provider}/${result.model}，${result.ms}ms，token in ${inTokens} / out ${outTokens}`,
+    );
+    return;
+  }
+  ctx?.logger?.warn?.(`[context-compactor] 模型摘要不可用（${result.reason}，${result.ms}ms），退回规则摘要`);
+}
+
+/**
+ * 裁剪一段 surface：生成摘要 → 写 shadow → 替换 surface → flush 并重新测量。
  * 手动工具和自动触发共用这一条路径。
  */
 async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts = {}) {
@@ -1295,7 +1512,6 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
   const beforeNodes = inventory.items.length;
   const intent = typeof opts.intent === 'string' ? opts.intent.trim() : '';
   const reason = typeof opts.reason === 'string' ? opts.reason : '';
-  const summary = opts.digest === false ? '' : buildDigest(inventory, startIdx, endIdx);
   const rangeText = `#${startIdx + 1}–#${endIdx + 1}（${count} 条，seq ${shadowedSeqs[0]}–${shadowedSeqs[shadowedSeqs.length - 1]}）`;
 
   const cutId = cutIdNow();
@@ -1316,6 +1532,64 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
     });
   }
 
+  // 摘要：优先让模型写（读者是下一次思考，规则切片读不出意图），
+  // 模型不可用/超时/报错一律退回规则摘要——摘要失败不能变成「不裁」。
+  let summary = '';
+  let summaryInfo = null;
+  if (opts.digest !== false) {
+    const ruleSummary = buildDigest(inventory, startIdx, endIdx);
+    summary = ruleSummary;
+    summaryInfo = { source: 'rule', ms: 0, ruleChars: ruleSummary.length };
+
+    if (opts.summarize !== false) {
+      const cutText = shadowItems
+        .map((item) => `[${item.role}/${item.kind}] ${item.text}`)
+        .join('\n\n');
+      // 摘要整条路径都不许把裁剪拖下水：选模型、拿服务这些前置步骤
+      // 一旦抛错，summarizeWithModel 内部的 try 还没生效，所以这里再兜一层。
+      let modelResult;
+      try {
+        modelResult = await summarizeWithModel(ctx, session, cutText, {
+          timeoutMs: opts.summaryTimeoutMs,
+          summaryProvider: opts.summaryProvider,
+          summaryModel: opts.summaryModel,
+        });
+      } catch (error) {
+        modelResult = {
+          ok: false,
+          reason: error instanceof Error ? error.message : String(error),
+          ms: 0,
+        };
+      }
+      logSummaryResult(ctx, modelResult);
+      if (modelResult.ok) {
+        summary = modelResult.text;
+        summaryInfo = {
+          source: 'model',
+          provider: modelResult.provider,
+          model: modelResult.model,
+          via: modelResult.via,
+          ms: modelResult.ms,
+          usage: modelResult.usage,
+        };
+      } else {
+        summaryInfo = {
+          source: 'rule',
+          fallback: modelResult.reason,
+          ms: modelResult.ms,
+          ruleChars: ruleSummary.length,
+        };
+      }
+
+      // 模型摘要是异步的（最长 60 秒）。这期间用户可能又发了一条消息，
+      // 那样 seq 区间和 surface 已经对不上，硬替会打乱顺序——直接放弃这一轮，什么都不改。
+      const surfaceNow = Array.isArray(session.surface?.nodes) ? session.surface.nodes.length : null;
+      if (surfaceNow !== null && surfaceNow !== inventory.items.length) {
+        throw new Error('会话在生成摘要期间有新消息，本次裁剪放弃（未改动会话）');
+      }
+    }
+  }
+
   const shadowEntry = {
     version: SHADOW_VERSION,
     cutId,
@@ -1324,6 +1598,8 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
     intent,
     reason,
     summary,
+    summarySource: summaryInfo?.source ?? 'none',
+    summaryMeta: summaryInfo,
     range: {
       fromIndex: startIdx + 1,
       toIndex: endIdx + 1,
@@ -1403,6 +1679,9 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
     rangeText,
     intent,
     summary,
+    summarySource: summaryInfo?.source ?? 'none',
+    summaryMeta: summaryInfo,
+    summaryMs: summaryInfo?.ms ?? 0,
     pruned: {
       deleted: pruned.deleted.length + rootPruned.deleted.length,
       freedBytes: (pruned.freedBytes ?? 0) + (rootPruned.freedBytes ?? 0),
@@ -1428,6 +1707,10 @@ export function crossSessionSettings(config) {
 function buildTools(ctx, root, options = {}) {
   const retention = options.retention ?? RETENTION_DEFAULT;
   const digestEnabled = options.digest !== false;
+  const summaryEnabled = options.summarize !== false;
+  const summaryTimeoutMs = options.summaryTimeoutMs;
+  const summaryProvider = options.summaryProvider;
+  const summaryModel = options.summaryModel;
   const crossSessionAccess = options.crossSessionAccess ?? 'off';
 
   const inspectTool = makeTool({
@@ -1530,6 +1813,10 @@ function buildTools(ctx, root, options = {}) {
         intent,
         reason: typeof args.reason === 'string' ? args.reason : '',
         digest: digestEnabled,
+        summarize: summaryEnabled,
+        summaryTimeoutMs,
+        summaryProvider,
+        summaryModel,
         retention,
       });
 
@@ -1545,7 +1832,14 @@ function buildTools(ctx, root, options = {}) {
         `  原文      : ${result.saved.jsonPath}`,
         `  可读副本  : ${result.saved.mdPath}`,
       ];
-      if (result.summary) lines.push(`  摘要      : 已写入替身消息（${result.summary.length} 字符）`);
+      if (result.summary) {
+        const via = result.summarySource === 'model'
+          ? `模型 ${result.summaryMeta?.model ?? '?'}，${result.summaryMs}ms`
+          : result.summaryMeta?.fallback
+            ? `规则兜底（模型失败：${result.summaryMeta.fallback}）`
+            : '规则生成';
+        lines.push(`  摘要      : ${via}，已写入替身消息（${result.summary.length} 字符）`);
+      }
       if (result.pruned && result.pruned.deleted > 0) {
         lines.push(`  清理      : 按保留策略删掉 ${result.pruned.deleted} 份旧存档，释放 ${formatInt(result.pruned.freedBytes)} 字节`);
       }
@@ -1748,6 +2042,15 @@ export function autoTrimSettings(config) {
 
   const rawKeep = Number(config?.autoTrimKeepHead);
   const keepHead = Number.isInteger(rawKeep) && rawKeep >= 0 ? rawKeep : 0;
+
+  // 摘要：默认让模型写，超时可调（测试里会压到几十毫秒）。
+  const rawSummaryTimeout = Number(config?.summaryTimeoutMs);
+  const summaryTimeoutMs = Number.isFinite(rawSummaryTimeout) && rawSummaryTimeout > 0
+    ? Math.min(rawSummaryTimeout, 600_000)
+    : SUMMARY_TIMEOUT_MS;
+  const summaryProvider = typeof config?.summaryProvider === 'string' ? config.summaryProvider.trim() : '';
+  const summaryModel = typeof config?.summaryModel === 'string' ? config.summaryModel.trim() : '';
+
   return {
     enabled: config?.autoTrimEnabled !== false,
     threshold,
@@ -1757,6 +2060,11 @@ export function autoTrimSettings(config) {
     releaseCap,
     overCapPolicy,
     keepHead,
+    digest: config?.digest !== false,
+    summary: config?.autoTrimSummary !== false,
+    summaryTimeoutMs,
+    summaryProvider,
+    summaryModel,
   };
 }
 
@@ -1990,6 +2298,10 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     intent,
     reason: 'auto trim: pressure over threshold',
     digest: settings.digest !== false,
+    summarize: settings.summary !== false,
+    summaryTimeoutMs: settings.summaryTimeoutMs,
+    summaryProvider: settings.summaryProvider,
+    summaryModel: settings.summaryModel,
     retention: settings.retention ?? RETENTION_DEFAULT,
   });
   cooldowns.set(session.id, Date.now());
@@ -2011,16 +2323,23 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
       outcomeText = `（未达目标：安全断点只够释放 ${formatInt(Math.round(plan.released))}，目标 ${formatInt(Math.round(plan.target))}）`;
     }
   }
+  const summaryText = result.summarySource === 'model'
+    ? `，摘要 模型 ${result.summaryMeta?.model ?? '?'} ${result.summaryMs}ms`
+    : result.summaryMeta?.fallback
+      ? `，摘要 规则兜底（${result.summaryMeta.fallback}）`
+      : '';
   noteAutoTrimStatus(session.id, {
     ok: true,
     reached: plan.reached !== false,
     capped: plan.capped === true,
     overCap: plan.overCap === true,
-    reason: `裁掉 ${result.count} 条，约 ${result.removedTokens} tokens${moveText}${outcomeText}`,
+    reason: `裁掉 ${result.count} 条，约 ${result.removedTokens} tokens${moveText}${outcomeText}${summaryText}`,
     ratio: pressure.ratio,
     target: plan.target,
+    summarySource: result.summarySource,
+    summaryMs: result.summaryMs,
   });
-  ctx.logger?.info?.(`[context-compactor] auto trimmed ${result.count} items (~${result.removedTokens} tokens), pressure ${(pressure.ratio * 100).toFixed(1)}%, total ${result.beforeTokens} -> ${result.afterTokens}${outcomeText}`);
+  ctx.logger?.info?.(`[context-compactor] auto trimmed ${result.count} items (~${result.removedTokens} tokens), pressure ${(pressure.ratio * 100).toFixed(1)}%, total ${result.beforeTokens} -> ${result.afterTokens}, summary ${result.summarySource}${result.summarySource === 'model' ? ` ${result.summaryMs}ms` : ''}${outcomeText}`);
   if (plan.reached === false) {
     ctx.logger?.warn?.(`[context-compactor] 未达目标/超上限：想要 ${Math.round(plan.target)} tokens，实际释放 ${Math.round(plan.released)}`);
   }
@@ -2119,13 +2438,21 @@ export function apply(ctx, config = {}) {
     });
   }
 
-  const tools = buildTools(ctx, root, { retention, digest: autoTrim.digest, crossSessionAccess });
+  const tools = buildTools(ctx, root, {
+    retention,
+    digest: autoTrim.digest,
+    summarize: autoTrim.summary,
+    summaryTimeoutMs: autoTrim.summaryTimeoutMs,
+    summaryProvider: autoTrim.summaryProvider,
+    summaryModel: autoTrim.summaryModel,
+    crossSessionAccess,
+  });
   for (const tool of tools) ctx.tools.register(tool);
   try {
     const clampText = autoTrim.targetClamped
       ? `（原 ${(autoTrim.targetClampFrom * 100).toFixed(1)}% 高于触发线 ${(autoTrim.threshold * 100).toFixed(1)}%，已夹取）`
       : '';
-    ctx.logger?.info?.(`context-compactor: 已注册 ${tools.map((tool) => tool.name).join(', ')}；shadow 目录 ${root}；官方自动压缩 ${takeover ? '已接管' : '未接管'}；自动裁剪 ${autoTrim.enabled ? `阈值 ${(autoTrim.threshold * 100).toFixed(1)}% → 目标 ${(autoTrim.target * 100).toFixed(1)}%${clampText}（单次上限 ${(autoTrim.releaseCap * 100).toFixed(1)}%，overCap ${autoTrim.overCapPolicy}）` : '关闭'}；跨会话 ${crossSessionAccess}；保留 ${retention.maxPerSession > 0 ? `每会话 ${retention.maxPerSession} 份` : '份数不限'} / ${retention.maxAgeDays > 0 ? `${retention.maxAgeDays} 天` : '天数不限'} / ${retention.maxTotalBytes > 0 ? `${Math.round(retention.maxTotalBytes / 1024 / 1024)}MB` : '总量不限'}`);
+    ctx.logger?.info?.(`context-compactor: 已注册 ${tools.map((tool) => tool.name).join(', ')}；shadow 目录 ${root}；官方自动压缩 ${takeover ? '已接管' : '未接管'}；自动裁剪 ${autoTrim.enabled ? `阈值 ${(autoTrim.threshold * 100).toFixed(1)}% → 目标 ${(autoTrim.target * 100).toFixed(1)}%${clampText}（单次上限 ${(autoTrim.releaseCap * 100).toFixed(1)}%，overCap ${autoTrim.overCapPolicy}；摘要 ${autoTrim.summary ? `模型（${autoTrim.summaryProvider && autoTrim.summaryModel ? `${autoTrim.summaryProvider}/${autoTrim.summaryModel}` : '跟随会话路由/便宜型号'}，超时 ${Math.round(autoTrim.summaryTimeoutMs / 1000)}s）` : '仅规则'}）` : '关闭'}；跨会话 ${crossSessionAccess}；保留 ${retention.maxPerSession > 0 ? `每会话 ${retention.maxPerSession} 份` : '份数不限'} / ${retention.maxAgeDays > 0 ? `${retention.maxAgeDays} 天` : '天数不限'} / ${retention.maxTotalBytes > 0 ? `${Math.round(retention.maxTotalBytes / 1024 / 1024)}MB` : '总量不限'}`);
   } catch {
     // 日志失败不影响工具注册。
   }

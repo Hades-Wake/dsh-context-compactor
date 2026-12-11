@@ -67,8 +67,8 @@
 
 插件监听 `session/event` 的 `turn/end`（用 `setImmediate` 推迟到当前事件发布结束，避免 `session.append` 重入），按压力（`ctx.tokenMeter.contextPressure(session).pressureTokens` ÷ 模型窗口，与 DSH 自己的压力表同源）触发。超过 `autoTrimThreshold`（默认 0.70）时：
 
-- 从 `#2`（或 `autoTrimKeepHead` 之后）开始，往后找工具调用配对平衡的断点，裁到「累计释放 ≥ 当前压力 − 窗口 × `autoTrimTargetRatio`（默认 0.25）」为止；配不出这么多就裁到最后一个安全断点，并在状态里记「未达目标」。单次释放不超过总量的 `autoTrimReleaseRatio`（默认 0.60，0.1.6 起从「固定比例」改成「上限」）；0.1.9 起目标默认 0.25、上限 0.60——从 0.70 压到 0.25 要释放 45 个点，0.40 的上限会把目标截断；
-- 替身消息的 intent 写「自动：压力 X%」，正文带六段规则摘要（任务目标 / 用户的关键要求·约束 / 已完成 / 当前进度 / 未完成 / 涉及文件），同一份文本也写进 shadow 的 `.md`（`## 摘要（规则生成，与替身消息一致）`）；
+- 从 `#2`（或 `autoTrimKeepHead` 之后）开始，往后找工具调用配对平衡的断点，裁到「累计释放 ≥ 当前压力 − 窗口 × `autoTrimTargetRatio`（默认 0.35）」为止；配不出这么多就裁到最后一个安全断点，并在状态里记「未达目标」。单次释放不超过总量的 `autoTrimReleaseRatio`（默认 0.60，0.1.6 起从「固定比例」改成「上限」）；0.2.0 起目标默认 0.35、上限 0.60；
+- 裁剪前先调一次模型（`ctx.llm.stream`，异步、60 秒超时）写交接条，替身消息正文就是这份摘要；模型没配好、报错、超时都退回 `buildDigest` 的规则六段（任务目标 / 用户的关键要求·约束 / 已完成 / 当前进度 / 未完成 / 涉及文件），**摘要失败不影响裁剪**；同一份文本写进 shadow 的 `.md`（`## 摘要（与替身消息一致）`，并标来源与 token）；
 - 同一会话两次自动裁剪至少隔 5 分钟（内存冷却，重启清零）；
 - 找不到安全断点、压力读不到、或裁剪失败时只记日志，不动会话（`context_inspect` 末行能看到上次结论）。
 
@@ -78,7 +78,7 @@
 - id: context-compactor
   config:
     autoTrimThreshold: 0.70       # 0–1，默认 0.70，触发线
-    autoTrimTargetRatio: 0.25     # 0–1，默认 0.25，裁到这条线；必须低于阈值
+    autoTrimTargetRatio: 0.35     # 0–1，默认 0.35，裁到这条线；必须低于阈值
     autoTrimReleaseRatio: 0.60    # 0–1，默认 0.60，单次释放上限
     autoTrimKeepHead: 0           # 默认 0，原样保留开头 N 条
     autoTrimEnabled: true         # false 关闭自动触发
@@ -106,4 +106,5 @@
 - 只支持在当前 agent 会话里调用（需要 `exec.agent.session`）。
 - 不需要排队到 idle：工具执行时当前 step 的请求已经构造并冻结，替换只影响下一个 step 的请求组装；实测同一 turn 内裁完继续执行正常。官方 `compactNow` 要排队是因为它中间有异步摘要窗口，本插件没有。
 - 不会自动判断该裁哪段；裁不裁、裁哪里由模型或人决定。
+
 

@@ -124,13 +124,13 @@ test('旧口径调用点仍然只拿到 startIdx/endIdx 两个键', () => {
 test('autoTrimSettings 给出目标与上限的默认值', () => {
   const defaults = autoTrimSettings({});
   assert.equal(defaults.threshold, 0.7);
-  assert.equal(defaults.target, 0.25, '默认压到窗口的 25%');
-  assert.equal(defaults.releaseCap, 0.6, '要能从 70% 释放 45 个点，上限必须高于它');
+  assert.equal(defaults.target, 0.35, '默认压到窗口的 35%');
+  assert.equal(defaults.releaseCap, 0.6, '要能从 70% 释放 35 个点，上限留足余量');
   assert.equal(defaults.targetClamped, false);
 
   assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0.6 }).target, 0.6);
   assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0.9 }).target, 0.65, '高于触发线时夹到 threshold-0.05');
-  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0 }).target, 0.25, '非法值回退默认');
+  assert.equal(autoTrimSettings({ autoTrimTargetRatio: 0 }).target, 0.35, '非法值回退默认');
 
   assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 0.2 }).releaseCap, 0.2);
   assert.equal(autoTrimSettings({ autoTrimReleaseRatio: 0 }).releaseCap, 0.6, '0 当非法，回退默认');
@@ -142,7 +142,7 @@ test('默认目标线也参与夹取：threshold 0.20 时目标夹到 0.15', () 
   assert.equal(settings.threshold, 0.2);
   assert.equal(settings.target, 0.15);
   assert.equal(settings.targetClamped, true);
-  assert.equal(settings.targetClampFrom, 0.25);
+  assert.equal(settings.targetClampFrom, 0.35);
 });
 
 test('显式目标线高于触发线时同样被夹住', () => {
@@ -279,7 +279,30 @@ function buildSession(extraTurns = 6) {
   return session;
 }
 
-function makeHarness(root, { tokensPerNode = 100, contextWindow = 1000 } = {}) {
+function fakeLlm(text = '模型摘要：把摘要改成模型生成，涉及 index.js。', { fail = false, hang = false } = {}) {
+  return {
+    listProviders() {
+      return [{ id: 'mock', models: [{ id: 'mock-flash' }] }];
+    },
+    async *stream(options) {
+      if (hang) {
+        await new Promise((resolve) => {
+          if (options?.signal?.aborted) resolve();
+          else options?.signal?.addEventListener('abort', resolve, { once: true });
+        });
+        return;
+      }
+      if (fail) throw new Error('mock llm 不可用');
+      yield { type: 'block-start', index: 0, blockType: 'text' };
+      yield { type: 'text-delta', index: 0, text };
+      yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+      yield { type: 'usage', usage: { inputTokens: 1200, outputTokens: 80 } };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+}
+
+function makeHarness(root, { tokensPerNode = 100, contextWindow = 1000, llm } = {}) {
   const registered = new Map();
   const ctx = {
     tools: { register(tool) { registered.set(tool.name, tool); return () => {}; } },
@@ -292,6 +315,7 @@ function makeHarness(root, { tokensPerNode = 100, contextWindow = 1000 } = {}) {
         return { contextWindow, pressureTokens: session.surface.nodes.length * tokensPerNode };
       },
     },
+    llm: llm ?? fakeLlm(),
     sessions: { async flush() { return true; } },
     logger: { info() {}, warn() {} },
   };
@@ -312,29 +336,80 @@ test('端到端：按目标线裁剪，并把存档统计写进 context_inspect'
   const result = await maybeAutoTrim(ctx, root, session, settings, new Map());
 
   assert.ok(result, '应该动手了');
-  assert.equal(result.count, 6, '800 → 目标 250，要释放 550，六条 100 够用');
+  assert.equal(result.count, 5, '800 → 目标 350，要释放 450，五条 100 够用');
   // mock 里每条节点固定 100 tokens，替身消息也算一条 100；
-  // 真实环境替身只有几百 token。所以这里按 <= 0.35 放宽。
-  assert.ok(result.afterTokens / 1000 <= 0.35, '裁完接近 25%，至少明显低于 35%');
+  // 真实环境替身只有几百 token。所以这里按 <= 0.45 放宽。
+  assert.ok(result.afterTokens / 1000 <= 0.45, '裁完接近 35%');
 
   const inspect = await registered.get('context_inspect').execute({}, { agent: { session } });
   const report = inspect.report;
   assert.match(report, /压力 80\.0% → /);
   assert.match(report, /存档：当前会话 1 份 · 共 .+ · 策略上限 每会话 20 份 \/ 30 天 \/ 全局 256\.0 MB/);
+  assert.match(report, /摘要 模型 mock-flash \d+ms/);
 
-  // 替身消息要有六段，且不能出现官方摘要的字样。
+  // 替身消息正文用的是模型摘要，不是规则切片。
+  const replacement = session.events
+    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
+    .at(-1);
+  const text = replacement.data.content[0].text;
+  assert.equal(result.summarySource, 'model');
+  assert.equal(result.summaryMeta.model, 'mock-flash');
+  assert.match(text, /模型摘要：把摘要改成模型生成/);
+  assert.doesNotMatch(text, /automatically generated/i);
+
+  // shadow 的 md 里是同一份摘要，并标注来源。
+  const cutId = result.cutId;
+  const md = fs.readFileSync(path.join(root, session.id, `${cutId}.md`), 'utf8');
+  assert.match(md, /## 摘要（与替身消息一致）/);
+  assert.match(md, /- 来源：模型 mock\/mock-flash，\d+ms/);
+  assert.match(md, /- token：in 1200 \/ out 80/);
+  assert.ok(md.includes('模型摘要：把摘要改成模型生成'), 'md 里也是模型摘要');
+  assert.ok(md.includes('## 任务目标') === false, '模型摘要不再带规则六段的标题');
+});
+
+test('模型失败时退回规则摘要，裁剪照常进行', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-compactor-fallback-'));
+  t.after(() => {
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 清理失败不掩盖测试 */ }
+  });
+
+  const { ctx, registered } = makeHarness(root, { llm: fakeLlm('', { fail: true }) });
+  const session = buildSession();
+  const settings = autoTrimSettings({});
+  const result = await maybeAutoTrim(ctx, root, session, settings, new Map());
+
+  assert.ok(result, '模型挂了也要裁');
+  assert.equal(result.summarySource, 'rule');
+  assert.match(result.summaryMeta.fallback, /mock llm 不可用/);
+  assert.ok(result.removedTokens > 0);
+
   const replacement = session.events
     .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
     .at(-1);
   const text = replacement.data.content[0].text;
   for (const heading of ['任务目标', '用户的关键要求/约束', '已完成', '当前进度', '未完成', '涉及文件']) {
-    assert.match(text, new RegExp(`## ${heading.replace('/', '\\/')}`), `替身消息缺「${heading}」`);
+    assert.match(text, new RegExp(`## ${heading.replace('/', '\\/')}`), `兜底摘要缺「${heading}」`);
   }
-  assert.doesNotMatch(text, /automatically generated/i);
+  const inspect = await registered.get('context_inspect').execute({}, { agent: { session } });
+  assert.match(inspect.report, /规则兜底（mock llm 不可用）/);
+});
 
-  // shadow 的 md 里要有同一份摘要。
-  const cutId = result.cutId;
-  const md = fs.readFileSync(path.join(root, session.id, `${cutId}.md`), 'utf8');
-  assert.match(md, /## 摘要（规则生成，与替身消息一致）/);
-  assert.ok(md.includes('## 任务目标'), 'md 里也有六段摘要');
+test('模型超时退回规则摘要，耗时记在结果里', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-compactor-timeout-'));
+  t.after(() => {
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 清理失败不掩盖测试 */ }
+  });
+
+  const { ctx } = makeHarness(root, { llm: fakeLlm('', { hang: true }) });
+  const session = buildSession();
+  const settings = autoTrimSettings({ summaryTimeoutMs: 50 });
+  const started = Date.now();
+  const result = await maybeAutoTrim(ctx, root, session, settings, new Map());
+  const elapsed = Date.now() - started;
+
+  assert.ok(result, '超时也要裁');
+  assert.equal(result.summarySource, 'rule');
+  assert.match(result.summaryMeta.fallback, /超时/);
+  assert.ok(result.summaryMeta.ms >= 40, `耗时应接近超时阈值，实际 ${result.summaryMeta.ms}ms`);
+  assert.ok(elapsed < 5000, `不该真的等 60 秒，实际 ${elapsed}ms`);
 });
