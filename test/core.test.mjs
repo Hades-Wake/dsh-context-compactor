@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { apply, disableAutoRows, planAutoTrim, autoTrimSettings, maybeAutoTrim, resolveSessionDir, listShadow } from '../index.js';
+import { apply, disableAutoRows, planAutoTrim, autoTrimSettings, maybeAutoTrim, resolveSessionDir, listShadow, provideGateService } from '../index.js';
 
 /**
  * 最小 Session 替身：只实现插件用到的 surface.nodes / eventAt / append / log。
@@ -643,4 +643,49 @@ test('crossSessionAccess all 允许 clean all，但仍不许恢复其他会话',
     invoke(harness, 'context_shadow', { action: 'restore', id: cutId, confirm: true, session: other.id }, current),
     /恢复只允许当前会话/,
   );
+});
+
+// ---------------------------------------------------------------------------
+// provideGateService：rc.1 回归（2026-12-13）
+// 旧实现在数组字面量里取 ctx.root，rc.1 对未声明属性会抛
+// `cannot get property "root" without inject`，导致 gate 永远不提供、
+// 内置 preset 全 pending。下面用会抛 .root 的 Proxy 复现那种 ctx。
+// ---------------------------------------------------------------------------
+
+function makeRc1Ctx({ provideWorks = true } = {}) {
+  const provided = [];
+  const base = {
+    logger: { warn() {}, info() {} },
+    reflect: undefined,
+  };
+  return {
+    provided,
+    ctx: new Proxy(base, {
+      get(target, prop) {
+        if (prop === 'root') throw new Error('cannot get property "root" without inject');
+        if (prop === 'provide') {
+          return (name) => {
+            if (!provideWorks) throw new Error('provide is not available');
+            provided.push(name);
+          };
+        }
+        return target[prop];
+      },
+    }),
+  };
+}
+
+test('provideGateService 在 rc.1 那种 .root 会抛的 ctx 下仍能 provide', () => {
+  const { ctx, provided } = makeRc1Ctx();
+  const state = { rewrites: 0 };
+  assert.equal(provideGateService(ctx, state), true);
+  assert.equal(state.gate, true);
+  assert.deepEqual(provided, ['contextCompactorGate']);
+});
+
+test('provideGateService 在 provide 不可用时不抛、只降级', () => {
+  const { ctx } = makeRc1Ctx({ provideWorks: false });
+  const state = { rewrites: 0 };
+  assert.equal(provideGateService(ctx, state), false);
+  assert.equal(state.gate, false);
 });

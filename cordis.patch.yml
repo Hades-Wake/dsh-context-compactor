@@ -3,26 +3,26 @@
       name: dsh-context-compactor
       config: {}
 
-# 让四个预设等 gate 服务出现后再解析自己的配置。
-# 没有这道屏障，internal/config 钩子可能晚于 preset 解析，
-# compaction-basic 的 auto:false 就改不到。
+# 2026-12-13 说明（dsh 0.3.0-rc.1）：
+# 这里刻意没有给 preset-standard/ptc/minimal/cordis 挂 `inject: [contextCompactorGate]`。
 #
-# 2026-12-09 22:10 结论：用数组形态，不用 { optional: [...] }。
-# 查过宿主 @deepseek-ai/cordis 的 Inject.resolve（lib/index.js:1563）：
-#   数组 -> 每个 name 当作一个必等依赖；
-#   对象 -> 每个 key 当作**服务名**，value 当作 intercept 配置。
-# 没有 { required, optional } 这种写法，写成对象会把 "optional" 当成一个服务名去等，
-# 而宿主没有这个服务，四个 preset 就会一直 pending，整个 profile 起不来。
-# 顺序保证靠插件内部：provideGateService 会试 ctx / ctx.reflect / ctx.root，
-# 并在 50 / 250 / 1000ms 重试三次；成功后 state.gate = true 并写回执。
-- id: preset-standard
-  inject: [contextCompactorGate]
-
-- id: preset-ptc
-  inject: [contextCompactorGate]
-
-- id: preset-minimal
-  inject: [contextCompactorGate]
-
-- id: preset-cordis
-  inject: [contextCompactorGate]
+# 早先那版屏障的本意是：让内置 preset 等本地插件先跑 apply，好把 compaction-basic 的
+# config.auto 改成 false，再让 preset 解析自己的插件。结果 rc.1 上升级后整套起不来：
+# 四个 preset 一直 pending（waiting for service: contextCompactorGate），注册表为空，
+# 新建会话报 agent-preset/not-found: Unknown agent preset: standard。
+#
+# 真实原因不是插件没激活（rewrite.jsonl 每次都记 4 条回执，apply 一直在跑），而是
+# provideGateService 里 `[ctx, ctx?.reflect, ctx?.root]` 这个数组字面量会去取 ctx.root，
+# 而 rc.1 的 ctx 代理对未在 inject 里声明的属性直接抛
+#   cannot get property "root" without inject
+# 于是每次尝试都在第一步炸掉、重试三次全失败、gate 永远不提供。该异常已在 index.js 里修掉
+# （只试 ctx / ctx.reflect，逐个兜异常），现在要恢复屏障也不会再卡住。
+#
+# 之所以仍然不挂 inject：order 已经由 internal/config 钩子本身保证——它是全局钩子，
+# 在每条 entry 的插件实例化之前触发并返回改写后的配置树，preset 拿到的就是 auto:false。
+# 屏障属于额外加固，且一旦 provide 出问题就是整机不可用，收益不抵风险。
+# 若将来确实要恢复，按下面四行加回去即可（服务已能正常提供）：
+#
+#   - id: preset-standard
+#     inject: [contextCompactorGate]
+#   （preset-ptc / preset-minimal / preset-cordis 同理）

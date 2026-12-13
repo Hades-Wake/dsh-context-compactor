@@ -1,3 +1,33 @@
+# 0.2.2 dsh 0.3.0-rc.1 下 gate 服务没 provide 的真因
+
+基线是 tag `v0.2.1`（`0ff3aac`）。
+
+**症状**：dsh 升到 0.3.0-rc.1 后，桌面端新建会话直接不可用 —— `agent-preset/not-found: Unknown agent preset: standard`。四个内置 preset 全部 pending（`waiting for service: contextCompactorGate`），注册表 definitions 为空。
+
+**真因不是「插件没激活」**。`rewrite.jsonl` 每次启动仍写 4 条 `changed:1` 回执，`apply()` 一直在跑，`internal/config` 钩子也一直在改树。真正的炸点在 `provideGateService()`：
+
+```js
+for (const target of [ctx, ctx?.reflect, ctx?.root]) { ... }
+```
+
+这个数组字面量会去读 `ctx.root`，而 rc.1 的 ctx 代理对「未在 `inject` 里声明」的属性直接抛 `cannot get property "root" without inject`。异常发生在 `for` 之前，于是每次 attempt 在第一步就炸掉，50/250/1000ms 三次重试全失败，gate 永远不提供 —— preset 等不到它，profile 就起不来。
+
+**改法**（`index.js` 的 `provideGateService`）：
+
+- 候选列表改成按需构造：先 `ctx`，再 `ctx.reflect`，两处各自 try 包裹，**不再碰 `ctx.root`**；
+- 每条通路的 `provide` 调用单独 catch，一条失败继续试下一条；
+- 失败仍走原有的重试与降级，绝不往外抛。
+
+**`cordis.patch.yml` 仍然不给 preset 挂 `inject`**。理由已写进文件注释：`internal/config` 是全局钩子，在每条 entry 实例化之前触发并返回改写后的配置树，顺序本来就成立，屏障只是额外加固；而硬屏障一旦 provide 失败就是整机不可用，收益不抵风险。注释里保留了恢复步骤 —— 现在恢复也不会再卡住（下面验过）。
+
+**测试**：新增 2 条 —— 用 `.root` 会抛的 Proxy ctx 复现 rc.1 那种上下文，断言仍能 provide、`state.gate=true`；再断言 provide 不可用时只降级、不抛。**59 条全过**。
+
+**验证**：
+
+- 本地 `ccdiag2`（desktop 同构，去掉 `@deepseek-ai/dsh-desktop-host`）：带 gate `inject` 覆盖启动 → 5 个 preset 全部激活，无 pending 告警、无 `startup failed`；不带 gate 覆盖 → 同样干净启动。
+- 桌面运行时那份是 `node_modules` 里的**目录拷贝**（不是 link），改插件源目录不会自动生效：需重跑 `dsh plugin --profile desktop install`，或在 app 关闭时覆盖 `node_modules\dsh-context-compactor\`。
+
+---
 # 0.2.1 默认目标 20%
 
 基线是 tag `v0.2.0`（`c821939`）。

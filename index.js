@@ -261,7 +261,8 @@ function appendRewriteReceipt(logPath, record, logger) {
  *
  * 2026-12-09 补：原来失败只 warn 一次就放弃。但 gate 是 preset 的加载屏障，
  * 服务一直不出现 = preset 永远等下去，整个 profile 起不来。现在：
- *   1. 依次试 ctx / ctx.reflect / ctx.root 三条 provide 路径；
+ *   1. 依次试 ctx / ctx.reflect 两条 provide 路径（1.0 之前还有 ctx.root，rc.1 起
+ *      访问未声明的 root 会抛异常，已去掉，见下面 candidates() 的注释）；
  *   2. 都失败就按 50/250/1000ms 重试（apply 时上下文可能还没装好）；
  *   3. 仍然失败才降级，并把状态记进 state.gate，供日志和回执区分。
  * 配套的 cordis.patch.yml 改成 optional 形态，降级时 preset 不再被挡住。
@@ -273,11 +274,41 @@ export function provideGateService(ctx, state) {
     rewrites: () => state.rewrites,
   });
 
+  // 2026-12-13 修复（dsh 0.3.0-rc.1）：
+  // 旧写法在数组字面量里直接取 ctx.root，而 rc.1 的 ctx 代理对「未在 inject 里声明」的
+  // 属性会直接抛 `cannot get property "root" without inject`。这个异常发生在 for 之前，
+  // 于是每次 attempt 都在第一步炸掉 → 50/250/1000ms 重试全失败 → gate 永远不提供 →
+  // 四个内置 preset 一直 pending、注册表为空、新建会话报 agent-preset/not-found。
+  // 现在改成：按需逐个取候选、每次访问和每次 provide 都各自兜住，且不再碰 ctx.root。
+  const candidates = () => {
+    const list = [];
+    try {
+      list.push(ctx);
+    } catch {
+      // ctx 本身取不到就没什么可试的了
+    }
+    try {
+      if (ctx?.reflect) list.push(ctx.reflect);
+    } catch {
+      // reflect 不可用时跳过
+    }
+    return list;
+  };
+
   const attempt = () => {
-    for (const target of [ctx, ctx?.reflect, ctx?.root]) {
-      if (target && typeof target.provide === 'function') {
-        target.provide(GATE_SERVICE, value);
+    for (const target of candidates()) {
+      let provide;
+      try {
+        provide = target?.provide;
+      } catch {
+        continue;
+      }
+      if (typeof provide !== 'function') continue;
+      try {
+        provide.call(target, GATE_SERVICE, value);
         return true;
+      } catch (error) {
+        ctx.logger?.warn?.(`[context-compactor] ${GATE_SERVICE} 这条路 provide 失败：${error?.message ?? error}`);
       }
     }
     return false;

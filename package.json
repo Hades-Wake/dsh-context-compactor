@@ -1,6 +1,6 @@
 {
   "name": "dsh-context-compactor",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "Manual context compaction tools: inspect the surface, trim a chosen range, keep the original in a shadow archive.",
   "type": "module",
@@ -35,5 +35,6 @@
     }
   }
 }
+
 
 
