@@ -1,3 +1,30 @@
+# 0.2.3 rc.1 下模型摘要真正拿得到 llm
+
+基线是 tag `v0.2.2`（`d0875b2`）。
+
+dsh 0.3.0-rc.1 的 ctx 代理对未在 `inject` 里声明的属性会抛
+`cannot get property "llm" without inject`。0.2.2 里写的是：
+
+```js
+llm = ctx?.llm ?? ctx?.get?.('llm') ?? null;
+```
+
+左边 `ctx.llm` 一抛，`??` 右边不会执行，整个 try 直接落到 `llm = null`；
+于是模型摘要一直报「宿主没有 llm 服务」，静默退回规则摘要。0.2.2 启动能起来，但摘要
+其实没走模型。
+
+改法：
+
+- 新增 `resolveLlm(ctx)`：先走不需要 inject 的 `ctx.get('llm')`，取不到再退回
+  `ctx.llm`（老宿主/测试 mock）；两边都失败才返回 null。
+- `pickSummaryTarget` 改成接收已解析的 `llmService`，不再二次访问 `ctx.llm`。
+- 新增 1 条回归测试：Proxy ctx 让 `.llm` 抛错、`.get('llm')` 可用，断言
+  `summarySource === 'model'`。**60 条测试全过**。
+
+失败兜底没变：拿不到 llm、模型报错、超时、空文本仍然退回 `buildDigest()`，裁剪照常。
+
+---
+
 # 0.2.2 dsh 0.3.0-rc.1 下 gate 服务没 provide 的真因
 
 基线是 tag `v0.2.1`（`0ff3aac`）。

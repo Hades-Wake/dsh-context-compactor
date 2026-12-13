@@ -304,6 +304,7 @@ function fakeLlm(text = '模型摘要：把摘要改成模型生成，涉及 ind
 
 function makeHarness(root, { tokensPerNode = 100, contextWindow = 1000, llm } = {}) {
   const registered = new Map();
+  const llmService = llm ?? fakeLlm();
   const ctx = {
     tools: { register(tool) { registered.set(tool.name, tool); return () => {}; } },
     tokenMeter: {
@@ -315,7 +316,11 @@ function makeHarness(root, { tokensPerNode = 100, contextWindow = 1000, llm } = 
         return { contextWindow, pressureTokens: session.surface.nodes.length * tokensPerNode };
       },
     },
-    llm: llm ?? fakeLlm(),
+    llm: llmService,
+    // rc.1 下 ctx.llm 会因未 inject 抛错，正式路径走 ctx.get('llm')。
+    get(name) {
+      return name === 'llm' ? llmService : undefined;
+    },
     sessions: { async flush() { return true; } },
     logger: { info() {}, warn() {} },
   };
@@ -365,6 +370,27 @@ test('端到端：按目标线裁剪，并把存档统计写进 context_inspect'
   assert.match(md, /- token：in 1200 \/ out 80/);
   assert.ok(md.includes('模型摘要：把摘要改成模型生成'), 'md 里也是模型摘要');
   assert.ok(md.includes('## 任务目标') === false, '模型摘要不再带规则六段的标题');
+});
+
+test('rc.1 的 ctx 代理读 .llm 会抛，仍能用 ctx.get 拿到模型写摘要', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-compactor-proxy-llm-'));
+  t.after(() => {
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 清理失败不掩盖测试 */ }
+  });
+
+  const { ctx } = makeHarness(root);
+  const guarded = new Proxy(ctx, {
+    get(target, prop, receiver) {
+      if (prop === 'llm') throw new Error('cannot get property "llm" without inject');
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const session = buildSession();
+  const result = await maybeAutoTrim(guarded, root, session, autoTrimSettings({}), new Map());
+
+  assert.ok(result, '摘要取模型失败也不能不裁');
+  assert.equal(result.summarySource, 'model', '应走 ctx.get("llm")，不是规则兜底');
+  assert.match(result.summary, /模型摘要/);
 });
 
 test('模型失败时退回规则摘要，裁剪照常进行', async (t) => {

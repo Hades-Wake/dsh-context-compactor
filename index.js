@@ -1368,14 +1368,13 @@ function clipForSummary(text, maxChars = SUMMARY_INPUT_MAX_CHARS) {
 }
 
 /** 便宜的摘要模型：显式配置 > 同 provider 的 flash/mini/lite > 会话当前路由 > 任意 provider 的便宜模型。 */
-function pickSummaryTarget(ctx, session, opts = {}) {
+function pickSummaryTarget(llmService, session, opts = {}) {
   const explicitProvider = typeof opts.summaryProvider === 'string' ? opts.summaryProvider.trim() : '';
   const explicitModel = typeof opts.summaryModel === 'string' ? opts.summaryModel.trim() : '';
   if (explicitProvider.length > 0 && explicitModel.length > 0) {
     return { provider: explicitProvider, model: explicitModel, source: 'config' };
   }
 
-  const llmService = ctx?.llm ?? ctx?.get?.('llm') ?? null;
   const providers = llmService?.listProviders?.() ?? [];
   const cheap = /(flash|mini|lite|small|nano|cheap|fast)/i;
   const modelIdsOf = (provider) => {
@@ -1418,6 +1417,25 @@ function pickSummaryTarget(ctx, session, opts = {}) {
 }
 
 /**
+ * 取 llm 服务。rc.1 的 ctx 代理对未在 inject 里声明的属性会抛
+ * `cannot get property "llm" without inject`，所以必须先走不需要 inject 的
+ * `ctx.get("llm")`；取不到再退回属性访问（老宿主 / 测试 mock 只有 ctx.llm）。
+ */
+function resolveLlm(ctx) {
+  try {
+    const viaGet = ctx?.get?.('llm');
+    if (viaGet) return viaGet;
+  } catch {
+    // ctx.get 不可用就退回属性访问
+  }
+  try {
+    return ctx?.llm ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 调一次模型写摘要。永远不抛：失败/超时都返回 {ok:false}，由调用方退回规则摘要。
  * 超时同时用 AbortController（让适配器停）和 Promise.race（防适配器不认 signal）。
  */
@@ -1425,18 +1443,13 @@ async function summarizeWithModel(ctx, session, text, opts = {}) {
   const started = Date.now();
   const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : SUMMARY_TIMEOUT_MS;
   const timeoutText = timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)}s` : `${timeoutMs}ms`;
-  let llm = null;
-  try {
-    llm = ctx?.llm ?? ctx?.get?.('llm') ?? null;
-  } catch {
-    llm = null;
-  }
+  const llm = resolveLlm(ctx);
   if (!llm || typeof llm.stream !== 'function') {
     return { ok: false, reason: '宿主没有 llm 服务', ms: 0 };
   }
   let target = null;
   try {
-    target = pickSummaryTarget(ctx, session, opts);
+    target = pickSummaryTarget(llm, session, opts);
   } catch {
     target = null;
   }
