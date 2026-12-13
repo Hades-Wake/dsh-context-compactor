@@ -265,7 +265,8 @@ function appendRewriteReceipt(logPath, record, logger) {
  *      访问未声明的 root 会抛异常，已去掉，见下面 candidates() 的注释）；
  *   2. 都失败就按 50/250/1000ms 重试（apply 时上下文可能还没装好）；
  *   3. 仍然失败才降级，并把状态记进 state.gate，供日志和回执区分。
- * 配套的 cordis.patch.yml 改成 optional 形态，降级时 preset 不再被挡住。
+ * 配套的 cordis.patch.yml 已不再给 preset 挂 gate（顺序由 internal/config 全局钩子保证），
+ * 降级也不会挡住 preset。
  */
 export function provideGateService(ctx, state) {
   const value = Object.freeze({
