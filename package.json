@@ -1,6 +1,6 @@
 {
   "name": "dsh-context-compactor",
-  "version": "0.2.3",
+  "version": "0.2.5",
   "private": true,
   "description": "Manual context compaction tools: inspect the surface, trim a chosen range, keep the original in a shadow archive.",
   "type": "module",
@@ -27,7 +27,7 @@
     "context"
   ],
   "scripts": {
-    "test": "node --test test/core.test.mjs test/eng-debt.test.mjs test/target-pressure.test.mjs"
+    "test": "node --test test/core.test.mjs test/eng-debt.test.mjs test/target-pressure.test.mjs test/calibration.test.mjs"
   },
   "dsh": {
     "bundle": {

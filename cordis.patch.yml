@@ -1,7 +1,13 @@
 - insert:
     - id: context-compactor
       name: dsh-context-compactor
-      config: {}
+      config:
+        # 语言锚（2026-12-15，0.2.5）：裁完只剩摘要时，唯一成段的强势文本是英文
+        # system prompt，思考语言会跟着切英文（12-15 夜间实测：turn 64 起全英文推理）。
+        # 这句话写进替身消息正文，作为新窗口第一段中文的锚点。
+        languageHint: '继续用中文思考和回复；语气按 D:\肥鱼\说话.md，别突然换成书面语或英文。'
+        # 摘要再附上「裁完仍留在窗口里」的最后 12 条，让它知道后面还要接着干什么。
+        summaryTailItems: 12
 
 # 2026-12-13 说明（dsh 0.3.0-rc.1）：
 # 这里刻意没有给 preset-standard/ptc/minimal/cordis 挂 `inject: [contextCompactorGate]`。

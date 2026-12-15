@@ -43,9 +43,19 @@ const GATE_SERVICE = 'contextCompactorGate';
  * 现在按「压到目标线」裁——要释放的量 = 当前压力 − 目标压力（窗口 × target）。
  */
 const AUTO_THRESHOLD_DEFAULT = 0.70;
-const AUTO_TARGET_DEFAULT = 0.20;
-/** 单次释放的硬上限（占总量的比例），防止一口气裁光。目标 20% 时要释放 50 个点，上限 0.60 留足余量。 */
+/**
+ * 2026-12-15 回调到 0.35：0.20 在 70% 触发时要一次释放 50 个点、裁得狠
+ * （当天实测一次裁掉 1225 条 / 约 37 万 tokens），摘要写漏一点就接不上。
+ * 先按 0.35 试一轮，觉得行再降。
+ */
+const AUTO_TARGET_DEFAULT = 0.35;
+/** 单次释放的硬上限（占总量的比例），防止一口气裁光。目标 35% 时要释放 35 个点，上限 0.60 留足余量。 */
 const AUTO_RELEASE_CAP_DEFAULT = 0.60;
+/**
+ * 防超调：选点如果会释放超过目标 1.3 倍，就退回上一个断点，宁可这次「未达目标」，
+ * 也不为了凑够目标把历史一次清太多。只对按 targetTokens 找断点的路径生效。
+ */
+const AUTO_OVERSHOOT_FACTOR = 1.3;
 /** 旧口径：只有调用方没给 target 时才按这个固定比例释放（保持既有调用行为不变）。 */
 const AUTO_RELEASE_RATIO = 0.13;
 const AUTO_COOLDOWN_MS = 5 * 60 * 1000;
@@ -75,6 +85,13 @@ const SUMMARY_TIMEOUT_MS = 60_000;
 const SUMMARY_MAX_TOKENS = 2000;
 /** 输入上限：几万 token 全塞给便宜模型既慢又贵，头尾各留一段就够。 */
 const SUMMARY_INPUT_MAX_CHARS = 48_000;
+/**
+ * 摘要除被裁段外，再附上「裁完还留在窗口里的」最后 N 条：
+ * 摘要要判断什么重要，得知道后面还要接着干什么。默认 12 条，0 = 关。
+ */
+const SUMMARY_TAIL_ITEMS = 12;
+/** 每条尾部上下文最多带多少字符，防止一条巨长工具输出吃掉整个预算。 */
+const SUMMARY_TAIL_ITEM_CHARS = 600;
 
 const SUMMARY_PROMPT = [
   '你在给一段即将被裁掉的对话写摘要。读者是同一个 AI 的下一次思考，它看不见原文，只能看见你写的这段。',
@@ -1436,6 +1453,30 @@ function resolveLlm(ctx) {
 }
 
 /**
+ * 给摘要输入补一段「裁完之后还在窗口里的对话」。
+ * 只补最后几条：摘要要判断重要性，至少得知道下一步要干什么，
+ * 但整窗（通常 70 万 token）塞进去既超时又贵，48k 字符的预算装不下。
+ */
+function withTailContext(cutText, inventory, endIdx, tailItems) {
+  const limit = Number.isInteger(tailItems) && tailItems >= 0 ? tailItems : SUMMARY_TAIL_ITEMS;
+  if (limit === 0) return cutText;
+  const tail = [];
+  for (let i = endIdx + 1; i < inventory.items.length && tail.length < limit; i += 1) {
+    const item = inventory.items[i];
+    if (!item || item.kind === 'replacement') continue;
+    const text = messageText(eventMessage(inventory.events[i]));
+    if (!text) continue;
+    tail.push(`[${item.role}/${item.kind}] ${truncate(text, SUMMARY_TAIL_ITEM_CHARS)}`);
+  }
+  if (tail.length === 0) return cutText;
+  return [
+    cutText,
+    '===== 裁完之后仍留在窗口里的对话（不会被裁；只用来判断哪些内容重要，不要复述这部分）=====',
+    ...tail,
+  ].join('\n\n');
+}
+
+/**
  * 调一次模型写摘要。永远不抛：失败/超时都返回 {ok:false}，由调用方退回规则摘要。
  * 超时同时用 AbortController（让适配器停）和 Promise.race（防适配器不认 signal）。
  */
@@ -1557,6 +1598,9 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
   const beforeNodes = inventory.items.length;
   const intent = typeof opts.intent === 'string' ? opts.intent.trim() : '';
   const reason = typeof opts.reason === 'string' ? opts.reason : '';
+  // 语言锚（2026-12-15）：裁完只剩摘要时，唯一成段的强势文本是英文 system prompt，
+  // 思考语言会跟着切英文。把一句「继续用中文」写进替身消息，让新窗口第一段中文是它。
+  const languageHint = typeof opts.languageHint === 'string' ? opts.languageHint.trim().slice(0, 200) : '';
   const rangeText = `#${startIdx + 1}–#${endIdx + 1}（${count} 条，seq ${shadowedSeqs[0]}–${shadowedSeqs[shadowedSeqs.length - 1]}）`;
 
   const cutId = cutIdNow();
@@ -1590,11 +1634,14 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
       const cutText = shadowItems
         .map((item) => `[${item.role}/${item.kind}] ${item.text}`)
         .join('\n\n');
+      const summaryText = opts.summaryTail === 0
+        ? cutText
+        : withTailContext(cutText, inventory, endIdx, opts.summaryTail);
       // 摘要整条路径都不许把裁剪拖下水：选模型、拿服务这些前置步骤
       // 一旦抛错，summarizeWithModel 内部的 try 还没生效，所以这里再兜一层。
       let modelResult;
       try {
-        modelResult = await summarizeWithModel(ctx, session, cutText, {
+        modelResult = await summarizeWithModel(ctx, session, summaryText, {
           timeoutMs: opts.summaryTimeoutMs,
           summaryProvider: opts.summaryProvider,
           summaryModel: opts.summaryModel,
@@ -1675,6 +1722,7 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
     `[上下文裁剪 · ${cutId}]`,
     `已裁掉第 ${startIdx + 1}–${endIdx + 1} 条，共 ${count} 条、约 ${formatInt(removedTokens)} tokens。原文在 shadow。`,
     ...(intent.length > 0 ? [`裁这段时我在追：${intent}`] : []),
+    ...(languageHint.length > 0 ? ['', languageHint] : []),
     ...(summary.length > 0 ? ['', summary] : []),
     '',
     `原文存档：${saved.jsonPath}`,
@@ -1756,6 +1804,8 @@ function buildTools(ctx, root, options = {}) {
   const summaryTimeoutMs = options.summaryTimeoutMs;
   const summaryProvider = options.summaryProvider;
   const summaryModel = options.summaryModel;
+  const languageHint = typeof options.languageHint === 'string' ? options.languageHint : '';
+  const summaryTail = options.summaryTail;
   const crossSessionAccess = options.crossSessionAccess ?? 'off';
 
   const inspectTool = makeTool({
@@ -1862,6 +1912,8 @@ function buildTools(ctx, root, options = {}) {
         summaryTimeoutMs,
         summaryProvider,
         summaryModel,
+        languageHint,
+        summaryTail,
         retention,
       });
 
@@ -2096,6 +2148,14 @@ export function autoTrimSettings(config) {
   const summaryProvider = typeof config?.summaryProvider === 'string' ? config.summaryProvider.trim() : '';
   const summaryModel = typeof config?.summaryModel === 'string' ? config.summaryModel.trim() : '';
 
+  // 语言锚：写进替身消息的一句话（比如「继续用中文思考和回复」）。
+  // 默认空——插件本身不规定会话用哪种语言。
+  const languageHint = typeof config?.languageHint === 'string' ? config.languageHint.trim().slice(0, 200) : '';
+
+  // 摘要附带「裁后还留在窗口里的」条数；0 关掉。
+  const rawTail = Number(config?.summaryTailItems);
+  const summaryTail = Number.isInteger(rawTail) && rawTail >= 0 ? Math.min(rawTail, 50) : SUMMARY_TAIL_ITEMS;
+
   return {
     enabled: config?.autoTrimEnabled !== false,
     threshold,
@@ -2110,6 +2170,8 @@ export function autoTrimSettings(config) {
     summaryTimeoutMs,
     summaryProvider,
     summaryModel,
+    languageHint,
+    summaryTail,
   };
 }
 
@@ -2147,6 +2209,9 @@ function sessionPressure(ctx, session) {
  * 从 keepHead 之后开始，找裁剪终点。三段式，保证单次释放量不超上限：
  *
  *   1. 正常路径：在「累计释放 ≥ target 且 ≤ cap」的平衡断点里取第一个（最小裁剪）。
+ *      2026-12-15 加防超调：要是这个断点释放超过 target × 1.3，退回上一个平衡断点并标
+ *      overshoot + reached=false（宁可这次未达目标，也不为凑够数一次清太多历史）；
+ *      上一个断点不存在时只能裁这个节点本身（节点粒度下限），仍标 overshoot。
  *   2. 被上限截断：没有断点同时满足两者时，取 ≤ cap 的最后一个平衡断点，标 capped；
  *      由调用方记「未达目标：上限只允许释放 X，需要 Y」，冷却后再裁一次。
  *   3. 单节点就超上限：连一个 ≤ cap 的平衡断点都没有时，只裁第一个平衡断点，
@@ -2175,6 +2240,12 @@ export function planAutoTrim(inventory, releaseRatio, opts = {}) {
   const target = Math.min(askTokens, capTokens);
   const clipped = askTokens > capTokens;
   const rich = wanted !== null || opts.allowPartial === true;
+  // 防超调只认「按目标 token 数选点」这条路径（老口径调用点保持原行为）。
+  const overshootFactor =
+    Number.isFinite(opts.overshootFactor) && opts.overshootFactor > 0
+      ? opts.overshootFactor
+      : AUTO_OVERSHOOT_FACTOR;
+  const guardOvershoot = wanted !== null && target > 0;
 
   let accumulated = 0;
   let lastUnderCap = -1;
@@ -2190,14 +2261,47 @@ export function planAutoTrim(inventory, releaseRatio, opts = {}) {
       firstBalanced = i;
       firstBalancedReleased = released;
     }
+    if (released >= target && released <= capTokens) {
+      if (guardOvershoot && released > target * overshootFactor) {
+        // 这个断点会把历史砍掉太多，退回上一个平衡断点，宁可这次未达目标。
+        if (lastUnderCap >= 0) {
+          return {
+            startIdx: start,
+            endIdx: lastUnderCap,
+            released: lastUnderCapReleased,
+            target,
+            capTokens,
+            reached: false,
+            capped: false,
+            overCap: false,
+            overshoot: true,
+            skippedReleased: released,
+            clipped,
+          };
+        }
+        // 没有更早的断点可退：只能裁这一个节点（节点粒度的下限），把超调标出来。
+        if (!rich) return { startIdx: start, endIdx: i };
+        return {
+          startIdx: start,
+          endIdx: i,
+          released,
+          target,
+          capTokens,
+          reached: true,
+          capped: false,
+          overCap: false,
+          overshoot: true,
+          skippedReleased: released,
+          clipped,
+        };
+      }
+      // 旧口径且调用方没要细节时，保持原来的两个键，老调用点不受影响。
+      if (!rich) return { startIdx: start, endIdx: i };
+      return { startIdx: start, endIdx: i, released, target, capTokens, reached: true, capped: false, overCap: false, overshoot: false, clipped };
+    }
     if (released <= capTokens) {
       lastUnderCap = i;
       lastUnderCapReleased = released;
-    }
-    if (released >= target && released <= capTokens) {
-      // 旧口径且调用方没要细节时，保持原来的两个键，老调用点不受影响。
-      if (!rich) return { startIdx: start, endIdx: i };
-      return { startIdx: start, endIdx: i, released, target, capTokens, reached: true, capped: false, overCap: false, clipped };
     }
     // 累计释放只增不减；越过上限后，后面的断点不可能再回到 cap 以内。
     if (released > capTokens) break;
@@ -2216,6 +2320,7 @@ export function planAutoTrim(inventory, releaseRatio, opts = {}) {
       reached: false,
       capped: true,
       overCap: false,
+      overshoot: false,
       clipped,
     };
   }
@@ -2231,6 +2336,7 @@ export function planAutoTrim(inventory, releaseRatio, opts = {}) {
       reached: false,
       capped: false,
       overCap: true,
+      overshoot: false,
       clipped,
     };
   }
@@ -2254,6 +2360,22 @@ function noteAutoTrimStatus(sessionId, patch) {
     const oldest = [...autoTrimStatus.entries()].sort((a, b) => a[1].at - b[1].at);
     for (const [id] of oldest.slice(0, autoTrimStatus.size - AUTO_STATUS_LIMIT)) autoTrimStatus.delete(id);
   }
+}
+
+/**
+ * 选点是在估算口径里做的（items[].tokens），报告要给真实口径的数字：
+ * 裁完把 plan 里的量按 scale 换算回去，状态行、日志、context_inspect 才和压力变化对得上。
+ */
+function rescalePlan(plan, scale) {
+  if (!plan || !Number.isFinite(scale) || scale <= 0 || scale === 1) return plan;
+  const toReal = (value) => (Number.isFinite(value) ? Math.round(value * scale) : value);
+  return {
+    ...plan,
+    released: toReal(plan.released),
+    target: toReal(plan.target),
+    capTokens: toReal(plan.capTokens),
+    ...(Number.isFinite(plan.skippedReleased) ? { skippedReleased: toReal(plan.skippedReleased) } : {}),
+  };
 }
 
 export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
@@ -2283,21 +2405,40 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   const wantTokens =
     targetRatio === null ? null : Math.max(0, pressure.totalTokens - targetRatio * pressure.contextWindow);
 
-  const plan =
-    wantTokens === null
+  // 口径换算（2026-12-15，0.2.5）：
+  // pressure.totalTokens 是真实用量（input + cacheRead），而 planAutoTrim 累加的是
+  // items[].tokens（tokenMeter 的节点估算价）。中文 + JSON 工具结果会被估得便宜，
+  // 本机 12-15 那次实测低估约 1.9 倍：要释放 532k，1225 条整段只估出 374k，
+  // 于是「永远凑不够目标」一路裁到底，历史全没，真实压力从 70.7% 掉到 6.7%。
+  // 所以先按 scale 把目标/上限折算成估算口径再选断点，选完再换算回真实口径报状态。
+  const itemSum = inventory.items.reduce(
+    (sum, item) => sum + (Number.isFinite(item.tokens) && item.tokens > 0 ? item.tokens : 0),
+    0,
+  );
+  const scale =
+    pressure.totalTokens > 0 && itemSum > 0 && Number.isFinite(pressure.totalTokens)
+      ? pressure.totalTokens / itemSum
+      : 1;
+  const wantEst = wantTokens === null ? null : wantTokens / scale;
+  const capEst = Math.max(1, capTokens / scale);
+
+  const plan = rescalePlan(
+    wantEst === null
       ? planAutoTrim(inventory, AUTO_RELEASE_RATIO, {
           keepHead: settings.keepHead,
           maxReleaseRatio: capRatio,
-          capTokens,
+          capTokens: capEst,
           allowPartial: true,
         })
       : planAutoTrim(inventory, 0, {
           keepHead: settings.keepHead,
-          targetTokens: wantTokens,
+          targetTokens: wantEst,
           maxReleaseRatio: capRatio,
-          capTokens,
+          capTokens: capEst,
           allowPartial: true,
-        });
+        }),
+    scale,
+  );
 
   if (plan === null) {
     const keepText = settings.keepHead > 0 ? `（要求保留开头 ${settings.keepHead} 条）` : '';
@@ -2347,10 +2488,14 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     summaryTimeoutMs: settings.summaryTimeoutMs,
     summaryProvider: settings.summaryProvider,
     summaryModel: settings.summaryModel,
+    languageHint: settings.languageHint,
+    summaryTail: settings.summaryTail,
     retention: settings.retention ?? RETENTION_DEFAULT,
   });
   cooldowns.set(session.id, Date.now());
 
+  // performTrim 报的释放量是估算口径（shadow 里存的也是这个），状态行按真实口径说。
+  const removedReal = Math.round(result.removedTokens * scale);
   // 状态里写清三件事：裁了多少、压力从多少降到多少、有没有达目标。
   const afterRatio = pressure.contextWindow > 0 ? result.afterTokens / pressure.contextWindow : null;
   const moveText =
@@ -2360,13 +2505,17 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   const capBasis = Number.isFinite(plan.capTokens) ? plan.capTokens : capTokens;
   let outcomeText = '';
   if (plan.reached === false) {
-    if (plan.overCap === true) {
+    if (plan.overshoot === true) {
+      outcomeText = `（防超调：下一个断点要释放 ${formatInt(Math.round(plan.skippedReleased ?? 0))}，超过目标 ${formatInt(Math.round(plan.target))} 的 ${AUTO_OVERSHOOT_FACTOR} 倍，退回上一个断点只释放 ${formatInt(Math.round(plan.released))}，未达目标）`;
+    } else if (plan.overCap === true) {
       outcomeText = `（超出上限：最小可裁片段 ${formatInt(Math.round(plan.released))} > 上限 ${formatInt(Math.round(capBasis))}，节点粒度下无法再小）`;
     } else if (plan.capped === true) {
       outcomeText = `（未达目标：单次上限 ${Math.round(capRatio * 100)}% 只允许释放 ${formatInt(Math.round(plan.released))}，需要 ${formatInt(Math.round(plan.target))}）`;
     } else {
       outcomeText = `（未达目标：安全断点只够释放 ${formatInt(Math.round(plan.released))}，目标 ${formatInt(Math.round(plan.target))}）`;
     }
+  } else if (plan.overshoot === true) {
+    outcomeText = `（防超调：单个节点就要释放 ${formatInt(Math.round(plan.skippedReleased ?? plan.released))}，超过目标的 ${AUTO_OVERSHOOT_FACTOR} 倍，节点粒度下无法再小）`;
   }
   const summaryText = result.summarySource === 'model'
     ? `，摘要 模型 ${result.summaryMeta?.model ?? '?'} ${result.summaryMs}ms`
@@ -2378,13 +2527,13 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     reached: plan.reached !== false,
     capped: plan.capped === true,
     overCap: plan.overCap === true,
-    reason: `裁掉 ${result.count} 条，约 ${result.removedTokens} tokens${moveText}${outcomeText}${summaryText}`,
+    reason: `裁掉 ${result.count} 条，约 ${formatInt(removedReal)} tokens（估算口径 ${formatInt(result.removedTokens)}）${moveText}${outcomeText}${summaryText}`,
     ratio: pressure.ratio,
     target: plan.target,
     summarySource: result.summarySource,
     summaryMs: result.summaryMs,
   });
-  ctx.logger?.info?.(`[context-compactor] auto trimmed ${result.count} items (~${result.removedTokens} tokens), pressure ${(pressure.ratio * 100).toFixed(1)}%, total ${result.beforeTokens} -> ${result.afterTokens}, summary ${result.summarySource}${result.summarySource === 'model' ? ` ${result.summaryMs}ms` : ''}${outcomeText}`);
+  ctx.logger?.info?.(`[context-compactor] auto trimmed ${result.count} items (~${formatInt(removedReal)} tokens real / ${formatInt(result.removedTokens)} est), pressure ${(pressure.ratio * 100).toFixed(1)}%, total ${result.beforeTokens} -> ${result.afterTokens}, summary ${result.summarySource}${result.summarySource === 'model' ? ` ${result.summaryMs}ms` : ''}${outcomeText}`);
   if (plan.reached === false) {
     ctx.logger?.warn?.(`[context-compactor] 未达目标/超上限：想要 ${Math.round(plan.target)} tokens，实际释放 ${Math.round(plan.released)}`);
   }
@@ -2490,6 +2639,8 @@ export function apply(ctx, config = {}) {
     summaryTimeoutMs: autoTrim.summaryTimeoutMs,
     summaryProvider: autoTrim.summaryProvider,
     summaryModel: autoTrim.summaryModel,
+    languageHint: autoTrim.languageHint,
+    summaryTail: autoTrim.summaryTail,
     crossSessionAccess,
   });
   for (const tool of tools) ctx.tools.register(tool);
