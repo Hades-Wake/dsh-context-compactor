@@ -71,6 +71,7 @@ const REMIND_AT_DEFAULT = 0.65;
 const REMIND_COOLDOWN_MS = 30 * 60 * 1000;
 const REMIND_TEXT_DEFAULT = [
   '先把「保存自己」做掉：写一份概要式备忘录——不要流水账，只留你自己觉得有意义的（判断、原话、没做完的、别踩的坑），三五段就够。',
+  '写的时候另起一行用 `【留存备忘】` 开头，后面正文，愿意的话用 `【/留存备忘】` 收尾——插件认这个标记，会把这段原样留在窗口里，不让模型替我转述。',
   '{{threshold}}% 之后我会自动裁掉大部分历史，裁完只剩一份摘要，写漏了就接不上。',
 ].join('\n');
 
@@ -106,6 +107,15 @@ const SUMMARY_INPUT_MAX_CHARS = 48_000;
 const SUMMARY_TAIL_ITEMS = 12;
 /** 每条尾部上下文最多带多少字符，防止一条巨长工具输出吃掉整个预算。 */
 const SUMMARY_TAIL_ITEM_CHARS = 600;
+
+/**
+ * 她自己写的备忘录的标题行（0.2.9）。
+ * 到 65% 那条提醒里会让她「另起一行写【留存备忘】」——插件认这个标记，
+ * 裁剪时把这一整段原样留在窗口里，而不是让模型转述她说过的话。
+ */
+const MEMO_MARKER_DEFAULT = '【留存备忘】';
+/** 备忘录能带进替身消息的字数上限（她自己写的，尽量别截，但要有顶）。 */
+const MEMO_MAX_CHARS = 12_000;
 
 /**
  * 摘要提示词两套：
@@ -1730,6 +1740,15 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
   const languageHint = typeof opts.languageHint === 'string' ? opts.languageHint.trim().slice(0, 200) : '';
   // 摘要风格：chat（默认，陪聊：关系/情绪/喜好/约定/原话）| work（任务/约束/进度/文件）。
   const summaryStyle = opts.summaryStyle === 'work' ? 'work' : 'chat';
+  // 她自己写的备忘录（0.2.9）：被裁区间正好盖住它时，原文整段搬进替身消息。
+  const memo =
+    opts.memo && typeof opts.memo.text === 'string' && opts.memo.text.trim().length > 0
+      ? {
+          turn: opts.memo.turn,
+          text: opts.memo.text.trim().slice(0, MEMO_MAX_CHARS),
+          chars: opts.memo.text.trim().length,
+        }
+      : null;
   const rangeText = `#${startIdx + 1}–#${endIdx + 1}（${count} 条，seq ${shadowedSeqs[0]}–${shadowedSeqs[shadowedSeqs.length - 1]}）`;
 
   const cutId = cutIdNow();
@@ -1823,6 +1842,7 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
     summary,
     summarySource: summaryInfo?.source ?? 'none',
     summaryMeta: summaryInfo,
+    memo: memo ? { turn: memo.turn, chars: memo.chars, carried: true } : null,
     range: {
       fromIndex: startIdx + 1,
       toIndex: endIdx + 1,
@@ -1854,6 +1874,15 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
     `已裁掉第 ${startIdx + 1}–${endIdx + 1} 条，共 ${count} 条、约 ${formatInt(removedTokens)} tokens。原文在 shadow。`,
     ...(intent.length > 0 ? [`裁这段时我在追：${intent}`] : []),
     ...(languageHint.length > 0 ? ['', languageHint] : []),
+    // 她自己写的备忘放在摘要前面：这段是原话，不是转述，读完这几段才轮到模型的摘要。
+    ...(memo
+      ? [
+          '',
+          `【我自己写的备忘 · 第 ${memo.turn} 轮 · 原样搬过来，一个字没改】`,
+          memo.text,
+          '（以上是我自己写的，不是摘要；原文也一并存在 shadow。）',
+        ]
+      : []),
     ...(summary.length > 0 ? ['', summary] : []),
     '',
     `原文存档：${saved.jsonPath}`,
@@ -2275,6 +2304,11 @@ export function autoTrimSettings(config) {
   const rawKeep = Number(config?.autoTrimKeepHead);
   const keepHead = Number.isInteger(rawKeep) && rawKeep >= 0 ? rawKeep : 0;
 
+  // 备忘录保护（0.2.9）：认她自己写的【留存备忘】段，裁不掉就整段搬进替身消息。
+  const memoGuard = config?.memoGuard !== false;
+  const rawMarker = typeof config?.memoMarker === 'string' ? config.memoMarker.trim() : '';
+  const memoMarker = rawMarker.length > 0 ? rawMarker.slice(0, 40) : MEMO_MARKER_DEFAULT;
+
   // 摘要：默认让模型写，超时可调（测试里会压到几十毫秒）。
   const rawSummaryTimeout = Number(config?.summaryTimeoutMs);
   const summaryTimeoutMs = Number.isFinite(rawSummaryTimeout) && rawSummaryTimeout > 0
@@ -2316,6 +2350,8 @@ export function autoTrimSettings(config) {
     releaseCap,
     overCapPolicy,
     keepHead,
+    memoGuard,
+    memoMarker,
     digest: config?.digest !== false,
     summary: config?.autoTrimSummary !== false,
     summaryTimeoutMs,
@@ -2362,6 +2398,41 @@ function sessionPressure(ctx, session) {
 }
 
 /**
+ * 认出她自己写的那段备忘录（0.2.9）。
+ *
+ * 提醒文案让她另起一行写 `【留存备忘】`，后面正文，愿意的话再写 `【/留存备忘】` 收尾；
+ * 没写结尾就取到那条消息末尾。从后往前找——她可能写过好几份，只认最近那份。
+ * 返回的是会话里原样的文字，一个字不改。
+ */
+export function findMemo(inventory, marker) {
+  const items = Array.isArray(inventory?.items) ? inventory.items : [];
+  const events = Array.isArray(inventory?.events) ? inventory.events : [];
+  if (items.length === 0) return null;
+
+  const head = typeof marker === 'string' && marker.trim() ? marker.trim() : MEMO_MARKER_DEFAULT;
+  const close = head.replace(/^【/, '【/');
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const text = messageText(eventMessage(events[i]));
+    if (!text || !text.includes(head)) continue;
+    let body = text.slice(text.lastIndexOf(head) + head.length);
+    const closeAt = body.indexOf(close);
+    if (closeAt >= 0) body = body.slice(0, closeAt);
+    body = body.trim();
+    if (body.length === 0) continue;
+    return {
+      index: items[i].index,
+      position: i,
+      turn: items[i].turn,
+      role: items[i].role,
+      head,
+      text: body,
+      chars: body.length,
+    };
+  }
+  return null;
+}
+
+/**
  * 从 keepHead 之后开始，找裁剪终点。三段式，保证单次释放量不超上限：
  *
  *   1. 正常路径：在「累计释放 ≥ target 且 ≤ cap」的平衡断点里取第一个（最小裁剪）。
@@ -2374,6 +2445,7 @@ function sessionPressure(ctx, session) {
  *      标 overCap。这是节点粒度的物理下限——不能把一条消息切一半。
  *
  * keepHead = 想原样保留的开头条目数（默认 0，即从 #2 开始裁）。
+ * stopAt = 不许越过的位置（她自己写的备忘录），给了就只裁到它前面。
  * 起点落在未闭合的工具调用中间时会往后挪到平衡边界。不裁到最后一个节点。
  * 上限口径：opts.capTokens 优先（自动裁剪传「窗口 × 比例」）；没给时退回
  * inventory.totalTokens × maxReleaseRatio。返回的 capTokens 就是实际生效的那个数。
@@ -2384,6 +2456,12 @@ export function planAutoTrim(inventory, releaseRatio, opts = {}) {
   let start = Math.max(1, keepHead);
   while (start < items.length && items[start].startBalanced === false) start += 1;
   if (start > items.length - 2) return null;
+
+  // 0.2.9：opts.stopAt 是「不许越过」的位置（0 基，不含）。她自己写的备忘录在那儿，
+  // 先试只裁到它前面，让那段原样留在窗口里；裁不够量时调用方会再放开这个限制。
+  const stopAt = Number.isInteger(opts.stopAt) && opts.stopAt > start ? opts.stopAt : null;
+  const limit = stopAt === null ? items.length - 1 : Math.min(stopAt, items.length - 1);
+  if (start >= limit) return null;
 
   const total = Number.isFinite(inventory.totalTokens) ? inventory.totalTokens : 0;
   const capRatio = Number.isFinite(opts.maxReleaseRatio) && opts.maxReleaseRatio > 0 ? opts.maxReleaseRatio : null;
@@ -2409,7 +2487,7 @@ export function planAutoTrim(inventory, releaseRatio, opts = {}) {
   let firstBalanced = -1;
   let firstBalancedReleased = 0;
 
-  for (let i = start; i < items.length - 1; i += 1) {
+  for (let i = start; i < limit; i += 1) {
     accumulated += items[i].tokens;
     if (!items[i].endBalanced) continue;
     const released = accumulated;
@@ -2640,13 +2718,14 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   const wantEst = wantTokens === null ? null : wantTokens / scale;
   const capEst = Math.max(1, capTokens / scale);
 
-  const plan = rescalePlan(
+  const planOnce = (stopAt) =>
     wantEst === null
       ? planAutoTrim(inventory, AUTO_RELEASE_RATIO, {
           keepHead: settings.keepHead,
           maxReleaseRatio: capRatio,
           capTokens: capEst,
           allowPartial: true,
+          stopAt,
         })
       : planAutoTrim(inventory, 0, {
           keepHead: settings.keepHead,
@@ -2654,14 +2733,36 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
           maxReleaseRatio: capRatio,
           capTokens: capEst,
           allowPartial: true,
-        }),
-    scale,
-  );
+          stopAt,
+        });
+
+  // 她自己写的备忘录（0.2.9）：先只裁到它前面，让它原样留在窗口里；
+  // 那样裁不够量时（它太靠前），才允许裁过它——但那段原文会整段搬进替身消息，
+  // 窗口里看到的仍是她自己写的字，不是模型转述。
+  const memo = settings.memoGuard ? findMemo(inventory, settings.memoMarker) : null;
+  const memoPos = memo && memo.position > settings.keepHead + 1 ? memo.position : null;
+  let memoCarry = null;
+  let planRaw;
+  if (memoPos !== null && wantEst !== null) {
+    const narrow = planOnce(memoPos);
+    const enough = narrow !== null && narrow.released >= Math.max(wantEst * 0.5, 1);
+    if (enough) {
+      planRaw = narrow;
+    } else {
+      planRaw = planOnce(null);
+      // 只有真裁过了她那段，才需要把原文搬过来；停在她前面就不必重复。
+      if (planRaw !== null && planRaw.endIdx >= memoPos) memoCarry = memo;
+    }
+  } else {
+    planRaw = planOnce(null);
+  }
+  const plan = rescalePlan(planRaw, scale);
 
   if (plan === null) {
     const keepText = settings.keepHead > 0 ? `（要求保留开头 ${settings.keepHead} 条）` : '';
+    const memoText = memo && memoPos !== null ? `（不越过 #${memo.index} 的备忘录）` : '';
     const want = wantTokens === null ? `${Math.round(AUTO_RELEASE_RATIO * 100)}%` : `${formatInt(Math.round(wantTokens))} tokens`;
-    const reason = `超线但找不到配对平衡、能释放 ${want} 的安全断点${keepText}`;
+    const reason = `超线但找不到配对平衡、能释放 ${want} 的安全断点${keepText}${memoText}`;
     noteAutoTrimStatus(session.id, { ok: false, reason, ratio: pressure.ratio });
     ctx.logger?.warn?.(`[context-compactor] pressure ${(pressure.ratio * 100).toFixed(1)}% over threshold, ${reason}`);
     return null;
@@ -2698,7 +2799,12 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
       !isDigestOrPointer(item.preview),
   );
   const opener = firstUser ? `；开头是「${firstUser.preview.slice(0, 40)}」` : '';
-  const intent = `自动：压力 ${(pressure.ratio * 100).toFixed(1)}%${opener}`;
+  const memoNote = memo
+    ? memoCarry
+      ? `；她自己写的备忘录（第 ${memo.turn} 轮，${formatInt(memo.chars)} 字）整段搬进替身消息`
+      : `；她自己写的备忘录（第 ${memo.turn} 轮）原样留在窗口里`
+    : '';
+  const intent = `自动：压力 ${(pressure.ratio * 100).toFixed(1)}%${opener}${memoNote}`;
   const result = await performTrim(ctx, root, session, inventory, plan.startIdx, plan.endIdx, {
     intent,
     reason: 'auto trim: pressure over threshold',
@@ -2711,6 +2817,7 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     summaryPrompt: settings.summaryPrompt,
     languageHint: settings.languageHint,
     summaryTail: settings.summaryTail,
+    memo: memoCarry,
     retention: settings.retention ?? RETENTION_DEFAULT,
   });
   cooldowns.set(session.id, Date.now());

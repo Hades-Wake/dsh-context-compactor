@@ -136,7 +136,9 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
     autoTrimTargetRatio: 0.20         # 可选，默认 0.20，一次裁到这条线；会被夹到 threshold − 0.05 以下
     autoTrimReleaseRatio: 0.60        # 可选，默认 0.60，单次释放上限（老版本是固定释放比例）
     autoTrimOverCapPolicy: "trim"     # 可选，trim | skip；单节点超上限时裁还是跳过，默认 trim
-    autoTrimKeepHead: 0               # 可选，默认 0，原样保留开头 N 条
+    autoTrimKeepHead: 0               # 可选，默认 0，原样保留开头 N 条（本机设 4，留开场导入）
+    memoGuard: true                   # 可选，默认 true，认她自己写的备忘录，裁不掉就整段搬进替身消息
+    memoMarker: "【留存备忘】"         # 可选，备忘录标题标记；正文取到 【/留存备忘】 或该条消息末尾
     crossSessionAccess: "off"         # 可选，off | read | all，默认 off
     digest: true                      # 可选，默认 true，替身消息带摘要
     autoTrimSummary: true             # 可选，默认 true，摘要交给模型写；false 则只用规则摘要
@@ -163,6 +165,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 > 口径换算（0.2.5）：压力（`pressureTokens`）和目标是真实用量，而选点累加的是 `tokenMeter` 的节点估算。中文 + JSON 工具结果会被估得便宜（本机实测低估约 1.9 倍），两套货币混用会让「要释放 532k」在估算口径里永远凑不够，于是一路裁到底。现在选点前按 `scale = 真实压力 / Σ 节点估算` 把目标和上限折算成估算口径，选完再换算回真实口径写状态——状态行的「约 X tokens」是真实口径，括号里的「估算口径 Y」是 shadow 里存的原始数。
 
 > 摘要风格（0.2.8）：默认 `chat`——这段对话是聊天、是陪伴，摘要要留的是关系与称呼、情绪及其来源、她在意什么（喜好/讨厌/说话方式/边界）、约定与承诺、聊到哪儿，外加抄几句她的原话；不写任务进度和代码路径。代码/项目会话把 `summaryStyle` 写成 `work` 就换回任务目标/约束/进度/文件那套。两套都只是提示词，`summaryPrompt` 可整段替换。
+> 她自己写的那段（0.2.9）：摘要终归是模型对同一段话的转述，所以先认她自己写的 `【留存备忘】…【/留存备忘】`——选点时先只裁到它前面，让那条消息原样留在窗口里；实在裁不够（那段太靠前）才裁过它，这时正文整段搬进替身消息、放在摘要前面，并注明「原文出自她自己」。配合 `autoTrimKeepHead`，裁完的窗口就是：开场导入 + 她的备忘 + 摘要（中段）+ 最后的对话。`memoGuard: false` 关掉这套，只留摘要。
 > 阈值提醒（0.2.6）：压力进到 `[remindAt, threshold)`（默认 65%–70%）时，插件往当前会话追加一条 user 角色的提醒（`source.reminder = true`），内容由 `remindText` 配。它和外部定时跑哨兵的区别：每轮 `turn/end` 都读同一个 pressure，到线就发，不依赖谁记得执行脚本；过低不发、到触发线交给裁剪、30 分钟内不重复。提醒是给「正在跑的自己」看的，不是给用户的通知——所以写在会话里，下一轮就能读到。
 
 `crossSessionAccess` 控制 `context_shadow` 的 `session` 参数能看多远：`off`（默认）只允许当前会话，`read` 允许跨会话 `list` / `read` / `search` / `find_seq`，`all` 再允许 `clean all` 和跨会话 `clean`。`restore` 永远只允许当前会话——把别人的对话注入进来比读更危险。
