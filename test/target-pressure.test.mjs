@@ -48,8 +48,8 @@ test('松：刚过 70%，只裁到目标线就停，不多丢', () => {
   assert.ok(plan.endIdx < inventory.items.length - 2, '没有一路裁到底');
 });
 
-test('稠密：条目大，凑够目标就用更少的条数', () => {
-  // 950 / 1000 = 95%，目标 55% → 要释放 400；上限 70% = 665，600 不超上限
+test('稠密：两条 300 释放 600 超过目标 1.3 倍，退回一条 300 并标未达目标', () => {
+  // 950 / 1000 = 95%，目标 55% → 要释放 400；600 > 400 × 1.3（520），退回上一个断点 300。
   const inventory = mkInventory(950, [300, 300, 300, 50]);
   const plan = planAutoTrim(inventory, 0, {
     targetTokens: 950 - 550,
@@ -57,10 +57,11 @@ test('稠密：条目大，凑够目标就用更少的条数', () => {
     allowPartial: true,
   });
   assert.equal(plan.target, 400);
-  assert.equal(plan.endIdx, 2, '两条 300 就够，不必再往后吃');
-  assert.equal(plan.released, 600);
-  assert.ok(plan.released >= plan.target);
-  assert.equal(plan.reached, true);
+  assert.equal(plan.endIdx, 1, '两条 300 会释放 600，超过目标 1.3 倍，退回第一条');
+  assert.equal(plan.released, 300);
+  assert.equal(plan.reached, false);
+  assert.equal(plan.overshoot, true);
+  assert.equal(plan.skippedReleased, 600);
   assert.equal(plan.capped, false);
   assert.equal(plan.overCap, false);
 });
@@ -117,6 +118,50 @@ test('旧口径调用点仍然只拿到 startIdx/endIdx 两个键', () => {
   assert.deepEqual(planAutoTrim(inventory, 0.1), { startIdx: 1, endIdx: 1 });
 });
 
+test('防超调：断点释放超过目标 1.3 倍就退回上一个断点，标未达目标', () => {
+  // 目标 300：第一个够数的断点是 600（> 390），上一个断点只有 200。
+  const inventory = mkInventory(1000, [100, 100, 400, 100, 100]);
+  const plan = planAutoTrim(inventory, 0, {
+    targetTokens: 300,
+    maxReleaseRatio: 0.6,
+    allowPartial: true,
+  });
+  assert.equal(plan.endIdx, 2, '退回到 200 那个断点，不是 600');
+  assert.equal(plan.released, 200);
+  assert.equal(plan.reached, false, '宁可记为未达目标');
+  assert.equal(plan.overshoot, true);
+  assert.equal(plan.skippedReleased, 600);
+  assert.equal(plan.capped, false);
+});
+
+test('防超调：没超过 1.3 倍就正常达标', () => {
+  // 目标 500，断点 600 ≤ 650，照常裁。
+  const inventory = mkInventory(1000, [100, 100, 400, 100, 100]);
+  const plan = planAutoTrim(inventory, 0, {
+    targetTokens: 500,
+    maxReleaseRatio: 0.6,
+    allowPartial: true,
+  });
+  assert.equal(plan.endIdx, 3);
+  assert.equal(plan.released, 600);
+  assert.equal(plan.reached, true);
+  assert.equal(plan.overshoot, false);
+});
+
+test('防超调：第一个节点就超调时只能裁这个节点，并标出来', () => {
+  // 没有更早的平衡断点可退，600 这个节点本身超过 200 × 1.3。
+  const inventory = mkInventory(1000, [600, 100, 100, 100]);
+  const plan = planAutoTrim(inventory, 0, {
+    targetTokens: 200,
+    maxReleaseRatio: 0.6,
+    allowPartial: true,
+  });
+  assert.equal(plan.endIdx, 1, '节点粒度下限，只能裁这一个');
+  assert.equal(plan.reached, true);
+  assert.equal(plan.overshoot, true);
+  assert.equal(plan.skippedReleased, 600);
+});
+
 // ---------------------------------------------------------------------------
 // 配置
 // ---------------------------------------------------------------------------
@@ -124,7 +169,7 @@ test('旧口径调用点仍然只拿到 startIdx/endIdx 两个键', () => {
 test('autoTrimSettings 给出目标与上限的默认值', () => {
   const defaults = autoTrimSettings({});
   assert.equal(defaults.threshold, 0.7);
-  assert.equal(defaults.target, 0.2, '默认压到窗口的 20%');
+  assert.equal(defaults.target, 0.20, '默认压到窗口的 20%');
   assert.equal(defaults.releaseCap, 0.6, '要能从 70% 释放 50 个点，上限留足余量');
   assert.equal(defaults.targetClamped, false);
 
@@ -341,10 +386,10 @@ test('端到端：按目标线裁剪，并把存档统计写进 context_inspect'
   const result = await maybeAutoTrim(ctx, root, session, settings, new Map());
 
   assert.ok(result, '应该动手了');
-  assert.equal(result.count, 6, '800 → 目标 200，要释放 600，六条 100 刚好');
+  assert.equal(result.count, 6, '800 → 目标 200，要释放 600，六条 100 到 600 才够');
   // mock 里每条节点固定 100 tokens，替身消息也算一条 100；
-  // 真实环境替身只有几百 token。所以这里按 <= 0.35 放宽。
-  assert.ok(result.afterTokens / 1000 <= 0.35, '裁完接近 20%');
+  // 真实环境替身只有几百 token。6 条裁掉后剩 3 条 = 300，目标 200 加一个节点的粒度偏差。
+  assert.ok(result.afterTokens / 1000 <= 0.35, '裁完接近 20%（节点粒度偏差内）');
 
   const inspect = await registered.get('context_inspect').execute({}, { agent: { session } });
   const report = inspect.report;

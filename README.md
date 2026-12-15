@@ -133,7 +133,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
     autoTrimEnabled: true             # 可选，默认 true
     takeOverOfficialAuto: true        # 可选；不写时跟随 autoTrimEnabled（手动模式默认不接管）
     autoTrimThreshold: 0.70           # 可选，默认 0.70，触发线
-    autoTrimTargetRatio: 0.35         # 可选，默认 0.35，一次裁到这条线；会被夹到 threshold − 0.05 以下
+    autoTrimTargetRatio: 0.20         # 可选，默认 0.20，一次裁到这条线；会被夹到 threshold − 0.05 以下
     autoTrimReleaseRatio: 0.60        # 可选，默认 0.60，单次释放上限（老版本是固定释放比例）
     autoTrimOverCapPolicy: "trim"     # 可选，trim | skip；单节点超上限时裁还是跳过，默认 trim
     autoTrimKeepHead: 0               # 可选，默认 0，原样保留开头 N 条
@@ -156,7 +156,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 
 `autoTrimThreshold` 是压力比例（prompt 侧 `contextPressure().pressureTokens` / 上下文窗口，和 DSH 自己的压力表同源；**不是** surface 消息量）。到线后从 `#2`（或 `autoTrimKeepHead` 之后）开始，找第一个配对平衡、累计释放 ≥「当前压力 − 窗口 × `autoTrimTargetRatio`」且不超过单次上限的断点裁掉。若这个断点的释放量超过目标的 1.3 倍，会退回上一个平衡断点并把状态记为「未达目标」（防超调，宁可少裁）；没有更早的断点可退时只能裁这一个节点并标 `overshoot`。没有这样的断点时：若存在不超上限的平衡断点，取最后一个并记「未达目标（上限截断）」；若最小断点本身就超上限，只裁这一个节点并记「超出上限」（节点粒度下不能把一条消息切一半）。目标线会被夹到低于触发线（`threshold − 0.05`），默认 0.35 也参与夹取。同一会话两次自动裁剪至少隔 5 分钟。
 
-> 0.20 太狠：一次要丢掉七成左右的内容，剩下全靠摘要接上。2026-12-15 实测一次裁掉 1225 条后已把默认目标调回 0.35；觉得还狠可以再调高。
+> 默认目标 0.20：触发 0.70、一次压到 0.20，是本机定的口径，剩下全靠摘要接上。2026-12-15 那次「压到 20% 却只剩 3%」不是这条线的错，是口径混用（估算 vs 真实）导致选点永远凑不够目标、一路裁到底——0.2.5 起按真实 token 折算，20% 就是 20%。中途 0.2.4/0.2.5 曾临时回调到 0.35，根因修掉后 0.2.7 回到 0.20。想更保守就写 utoTrimTargetRatio: 0.35。
 
 > 口径换算（0.2.5）：压力（`pressureTokens`）和目标是真实用量，而选点累加的是 `tokenMeter` 的节点估算。中文 + JSON 工具结果会被估得便宜（本机实测低估约 1.9 倍），两套货币混用会让「要释放 532k」在估算口径里永远凑不够，于是一路裁到底。现在选点前按 `scale = 真实压力 / Σ 节点估算` 把目标和上限折算成估算口径，选完再换算回真实口径写状态——状态行的「约 X tokens」是真实口径，括号里的「估算口径 Y」是 shadow 里存的原始数。
 

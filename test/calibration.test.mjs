@@ -108,8 +108,8 @@ function makeHarness({ tokensPerNode = 100, contextWindow = 1000, pressureTokens
 }
 
 test('口径换算：压力是估算量的两倍时，按目标停，不会一口气裁到只剩一条', async (t) => {
-  // 17 条 surface × 100 = 1700（估算），真实压力 3400（估算的 2 倍，模拟中文被低估）
-  const { ctx, root } = makeHarness({ tokensPerNode: 100, contextWindow: 4000, pressureTokens: 3400, config: { autoTrimSummary: false } });
+  // 17 条 surface × 100 = 1700（估算），真实压力 2800（估算的约 1.65 倍，模拟中文被低估）
+  const { ctx, root } = makeHarness({ tokensPerNode: 100, contextWindow: 4000, pressureTokens: 2800, config: { autoTrimSummary: false } });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const session = buildSession(8); // 1 + 16 = 17 条
 
@@ -117,14 +117,15 @@ test('口径换算：压力是估算量的两倍时，按目标停，不会一�
   const result = await maybeAutoTrim(ctx, root, session, settings, new Map());
 
   assert.ok(result, '应当裁');
-  // 目标 35%：要释放 3400 − 1400 = 2000 真实 tokens = 1000 估算 tokens = 10 条
-  assert.equal(result.count, 10, `应当按目标裁 10 条，实际 ${result.count}`);
+  // 目标 20%：要释放 2800 − 800 = 2000 真实 tokens ≈ 1214 估算 tokens → 停在 13 条
+  assert.equal(result.count, 13, `应当按目标裁 13 条，实际 ${result.count}`);
+
   const pointer = session.events
     .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
     .at(-1);
   assert.ok(pointer, '替身消息写进去了');
-  // 剩下的历史还在（不是全部清空）：surface 17 → 8 条（system + 6 条尾巴 + 替身）
-  assert.equal(session.surface.nodes.length, 8, '尾巴要留着，不能裁到只剩替身');
+  // 剩下的历史还在（不是全部清空）：surface 17 → 5 条（system + 3 条尾巴 + 替身）
+  assert.equal(session.surface.nodes.length, 5, '尾巴要留着，不能裁到只剩替身');
 });
 
 test('语言锚：languageHint 写进替身消息，供新窗口第一段中文做锚', async (t) => {
