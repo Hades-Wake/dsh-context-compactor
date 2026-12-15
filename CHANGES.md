@@ -1,3 +1,22 @@
+# 0.2.6 阈值提醒：65% 就在会话里喊「做五件事」
+
+基线是 0.2.5。起因：原来靠外部 `D:\肥鱼\_tools\上下文哨兵.mjs --check` 定时跑，
+人一忙就忘，常常是到 70% 被裁完才发现备忘录没写。
+
+- 新增 `maybeRemind()`：`turn/end` 后读同一个 `contextPressure()`，压力进
+  `[remindAt, threshold)`（默认 0.65–0.70）就往会话追加一条 user 角色提醒，
+  `source: { kind: 'plugin:dsh-context-compactor', reminder: true }`。
+- 提醒只在这段带里发：低于 `remindAt` 不发（还宽裕）、到 `threshold` 交给裁剪、
+  30 分钟冷却（`remindCooldownMs`）、最后一条已是提醒时不叠加；压力回落到线下会清状态，
+  下次过线重新提醒。
+- `remindText` 可配，支持 `{{percent}}` / `{{threshold}}` 占位；默认文案只讲
+  「写一份概要式备忘录」，具体五件事写在本机 `cordis.patch.yml`。
+- `isDigestOrPointer` 增加 `[上下文提醒 ·`，避免替身消息的「开头是「」指到提醒上。
+- 启动日志多一行提醒线；测试新增 4 条（带内触发/带外不发/文案占位/0 关闭），
+  全量 **71 条通过**。
+
+---
+
 # 0.2.5 口径换算：目标 35% 真的停在 35%
 
 基线是 0.2.4。0.2.4 只加了防超调，没解决根因：**两套 token 口径混用**。

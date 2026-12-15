@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { apply, autoTrimSettings, maybeAutoTrim } from '../index.js';
+import { apply, autoTrimSettings, maybeAutoTrim, maybeRemind } from '../index.js';
 
 /**
  * 0.2.5 的三条回归：口径换算、语言锚、摘要尾部上下文。
@@ -164,4 +164,54 @@ test('summaryTailItems=0 时不附尾部上下文', async (t) => {
   await maybeAutoTrim(ctx, root, session, autoTrimSettings({ summaryTailItems: 0 }), new Map());
   assert.equal(prompts.length, 1);
   assert.doesNotMatch(prompts[0], /裁完之后仍留在窗口里的对话/);
+});
+
+test('阈值提醒：65%~70% 才发一条，冷却期内不重复', (t) => {
+  const { ctx, root } = makeHarness({ tokensPerNode: 100, contextWindow: 2500, pressureTokens: 1700 });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const session = buildSession(8); // 17 条 → 1700 / 2500 = 68%
+  const settings = autoTrimSettings({});
+  const reminders = new Map();
+
+  const first = maybeRemind(ctx, session, settings, reminders);
+  assert.ok(first, '68% 在提醒带里，应当提醒');
+  const remind = session.events
+    .filter((event) => event.type === 'user/message' && event.data?.source?.reminder === true)
+    .at(-1);
+  assert.ok(remind, '提醒写进了会话');
+  const text = remind.data.content[0].text;
+  assert.match(text, /^\[上下文提醒 · 68\.0%\]/);
+  assert.match(text, /这不是新的用户指令/);
+  assert.match(text, /70% 之后我会自动裁掉大部分历史/);
+
+  const second = maybeRemind(ctx, session, settings, reminders);
+  assert.equal(second, null, '冷却期内不重复提醒');
+});
+
+test('阈值提醒：低于提醒线不发，到触发线也不发', (t) => {
+  const low = makeHarness({ tokensPerNode: 100, contextWindow: 2500, pressureTokens: 1500 }); // 60%
+  t.after(() => fs.rmSync(low.root, { recursive: true, force: true }));
+  assert.equal(maybeRemind(low.ctx, buildSession(8), autoTrimSettings({}), new Map()), null, '60% 还宽裕，不提醒');
+
+  const high = makeHarness({ tokensPerNode: 100, contextWindow: 2500, pressureTokens: 1750 }); // 70%
+  t.after(() => fs.rmSync(high.root, { recursive: true, force: true }));
+  assert.equal(maybeRemind(high.ctx, buildSession(8), autoTrimSettings({}), new Map()), null, '到触发线交给裁剪，不再提醒');
+});
+
+test('阈值提醒：文案可配，占位符会被换掉', (t) => {
+  const { ctx, root } = makeHarness({ tokensPerNode: 100, contextWindow: 2500, pressureTokens: 1700 });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const session = buildSession(8);
+  const settings = autoTrimSettings({ remindText: '现在 {{percent}}%，我盯着 {{threshold}}% 这条线：先写备忘录。' });
+  maybeRemind(ctx, session, settings, new Map());
+  const text = session.events
+    .filter((event) => event.type === 'user/message' && event.data?.source?.reminder === true)
+    .at(-1).data.content[0].text;
+  assert.match(text, /现在 68\.0%，我盯着 70% 这条线/);
+});
+
+test('阈值提醒：remindAt=0 关闭', (t) => {
+  const { ctx, root } = makeHarness({ tokensPerNode: 100, contextWindow: 2500, pressureTokens: 1700 });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal(maybeRemind(ctx, buildSession(8), autoTrimSettings({ remindAt: 0 }), new Map()), null);
 });

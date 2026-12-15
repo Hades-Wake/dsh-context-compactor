@@ -145,6 +145,9 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
     summaryTimeoutMs: 60000           # 可选，模型摘要超时，默认 60 秒；超时退回规则摘要
     summaryTailItems: 12              # 可选，摘要再附上「裁完仍留在窗口里」的最后 N 条，0 关闭
     languageHint: ""                  # 可选，写进替身消息的一句话（如「继续用中文思考和回复」），默认空
+    remindAt: 0.65                    # 可选，到这条线先在会话里发一条提醒（「保存自己」）；0 关闭
+    remindCooldownMs: 1800000         # 可选，同一会话两次提醒的最小间隔，默认 30 分钟
+    remindText: ""                    # 可选，提醒正文；支持 {{percent}} / {{threshold}} 占位
     retention:                        # 可选，存档保留策略，0 = 该项不限
       maxPerSession: 20
       maxAgeDays: 30
@@ -156,6 +159,8 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 > 0.20 太狠：一次要丢掉七成左右的内容，剩下全靠摘要接上。2026-12-15 实测一次裁掉 1225 条后已把默认目标调回 0.35；觉得还狠可以再调高。
 
 > 口径换算（0.2.5）：压力（`pressureTokens`）和目标是真实用量，而选点累加的是 `tokenMeter` 的节点估算。中文 + JSON 工具结果会被估得便宜（本机实测低估约 1.9 倍），两套货币混用会让「要释放 532k」在估算口径里永远凑不够，于是一路裁到底。现在选点前按 `scale = 真实压力 / Σ 节点估算` 把目标和上限折算成估算口径，选完再换算回真实口径写状态——状态行的「约 X tokens」是真实口径，括号里的「估算口径 Y」是 shadow 里存的原始数。
+
+> 阈值提醒（0.2.6）：压力进到 `[remindAt, threshold)`（默认 65%–70%）时，插件往当前会话追加一条 user 角色的提醒（`source.reminder = true`），内容由 `remindText` 配。它和外部定时跑哨兵的区别：每轮 `turn/end` 都读同一个 pressure，到线就发，不依赖谁记得执行脚本；过低不发、到触发线交给裁剪、30 分钟内不重复。提醒是给「正在跑的自己」看的，不是给用户的通知——所以写在会话里，下一轮就能读到。
 
 `crossSessionAccess` 控制 `context_shadow` 的 `session` 参数能看多远：`off`（默认）只允许当前会话，`read` 允许跨会话 `list` / `read` / `search` / `find_seq`，`all` 再允许 `clean all` 和跨会话 `clean`。`restore` 永远只允许当前会话——把别人的对话注入进来比读更危险。
 

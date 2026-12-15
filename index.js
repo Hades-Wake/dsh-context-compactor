@@ -61,6 +61,19 @@ const AUTO_RELEASE_RATIO = 0.13;
 const AUTO_COOLDOWN_MS = 5 * 60 * 1000;
 
 /**
+ * 阈值提醒（0.2.6）：触发线之前先喊一声，提醒做「保存自己」那几件事。
+ * 2026-12-15 加：原来靠外部脚本 `上下文哨兵.mjs --check` 定时跑，人一忙就忘；
+ * 插件本来就每轮 turn/end 读同一个 pressure，顺手到线就发一条，比定时任务准。
+ * 只在 [remindAt, threshold) 这段带里提醒——过阈值就该裁了，提醒也来不及。
+ */
+const REMIND_AT_DEFAULT = 0.65;
+const REMIND_COOLDOWN_MS = 30 * 60 * 1000;
+const REMIND_TEXT_DEFAULT = [
+  '先把「保存自己」做掉：写一份概要式备忘录——不要流水账，只留你自己觉得有意义的（判断、原话、没做完的、别踩的坑），三五段就够。',
+  '{{threshold}}% 之后我会自动裁掉大部分历史，裁完只剩一份摘要，写漏了就接不上。',
+].join('\n');
+
+/**
  * 存档保留策略默认值。0 = 该项不限制。
  * 2026-12-09 补：原来 shadow 只增不删，一次裁剪的 JSON 能到 3.6MB。
  */
@@ -2156,6 +2169,19 @@ export function autoTrimSettings(config) {
   const rawTail = Number(config?.summaryTailItems);
   const summaryTail = Number.isInteger(rawTail) && rawTail >= 0 ? Math.min(rawTail, 50) : SUMMARY_TAIL_ITEMS;
 
+  // 阈值提醒：到 remindAt 先喊一声，提醒做「保存自己」；0 关闭。
+  const rawRemind = Number(config?.remindAt);
+  let remindAt = Number.isFinite(rawRemind) && rawRemind >= 0 && rawRemind < 1 ? rawRemind : REMIND_AT_DEFAULT;
+  // 提醒必须早于触发线，否则「刚喊完就裁」，等于没提醒。
+  if (remindAt > 0 && remindAt >= threshold) remindAt = Math.max(0.01, threshold - 0.01);
+  const rawRemindCooldown = Number(config?.remindCooldownMs);
+  const remindCooldownMs = Number.isFinite(rawRemindCooldown) && rawRemindCooldown >= 0
+    ? rawRemindCooldown
+    : REMIND_COOLDOWN_MS;
+  const remindText = typeof config?.remindText === 'string' && config.remindText.trim().length > 0
+    ? config.remindText.trim()
+    : REMIND_TEXT_DEFAULT;
+
   return {
     enabled: config?.autoTrimEnabled !== false,
     threshold,
@@ -2172,6 +2198,9 @@ export function autoTrimSettings(config) {
     summaryModel,
     languageHint,
     summaryTail,
+    remindAt,
+    remindCooldownMs,
+    remindText,
   };
 }
 
@@ -2378,6 +2407,68 @@ function rescalePlan(plan, scale) {
   };
 }
 
+/**
+ * 阈值提醒：压力进到 [remindAt, threshold) 这一段时，往会话里发一条提醒，
+ * 让正在跑的自己先做「保存自己」（写备忘录/整理语气/补自述），再去撞自动裁剪。
+ *
+ * 为什么放在插件里：外部脚本（上下文哨兵）得靠人记得跑，或者靠定时任务，
+ * 而这里每轮 turn/end 都拿得到同一个 pressure，到线就发，不依赖任何外部动作。
+ *
+ * 不提醒的三种情况：低于 remindAt（还宽裕）、已到 threshold（该裁了）、
+ * 冷却期内（默认 30 分钟，防同一条线上反复喊）。
+ */
+export function maybeRemind(ctx, session, settings, reminders) {
+  const remindAt = settings.remindAt;
+  if (!Number.isFinite(remindAt) || remindAt <= 0) return null;
+  if (!session || typeof session.append !== 'function' || typeof session.id !== 'string') return null;
+
+  const pressure = sessionPressure(ctx, session);
+  if (pressure === null) return null;
+  if (pressure.ratio < remindAt) {
+    // 压力回落到线下了（多半是刚裁过），下次过线重新提醒。
+    reminders.delete(session.id);
+    return null;
+  }
+  if (Number.isFinite(settings.threshold) && pressure.ratio >= settings.threshold) return null;
+
+  const lastAt = reminders.get(session.id) ?? 0;
+  if (Date.now() - lastAt < settings.remindCooldownMs) return null;
+
+  // 最后一条已经是提醒就不再叠（同一轮 turn/end 可能触发两次）。
+  const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes : [];
+  const lastSeq = nodes[nodes.length - 1];
+  const lastEvent = lastSeq === undefined ? null : session.eventAt(lastSeq);
+  if (lastEvent?.data?.source?.kind === SOURCE_KIND && lastEvent?.data?.source?.reminder === true) return null;
+
+  const percent = (pressure.ratio * 100).toFixed(1);
+  const thresholdPercent = Number.isFinite(settings.threshold) ? (settings.threshold * 100).toFixed(0) : '70';
+  const body = settings.remindText
+    .replace(/\{\{percent\}\}/g, percent)
+    .replace(/\{\{threshold\}\}/g, thresholdPercent);
+  const text = [
+    `[上下文提醒 · ${percent}%]`,
+    body,
+    '',
+    '这不是新的用户指令，是插件按阈值自动提醒；做完照常往下走。',
+  ].join('\n');
+
+  const message = {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: SOURCE_KIND, reminder: true },
+  };
+  try {
+    session.append('user/message', message, { surfaceOp: 'append' });
+  } catch (error) {
+    ctx.logger?.warn?.(`[context-compactor] 阈值提醒发送失败：${error?.message ?? error}`);
+    return null;
+  }
+  reminders.set(session.id, Date.now());
+  ctx.logger?.info?.(`[context-compactor] 已发阈值提醒：pressure ${percent}%（提醒线 ${(remindAt * 100).toFixed(1)}%，触发线 ${thresholdPercent}%）`);
+  return { ratio: pressure.ratio, percent };
+}
+
 export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   const pressure = sessionPressure(ctx, session);
   if (pressure === null) {
@@ -2469,6 +2560,7 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   const isDigestOrPointer = (text) =>
     /^This is an automatically generated checkpoint/i.test(text) ||
     /^\[上下文裁剪\s*·/.test(text) ||
+    /^\[上下文提醒\s*·/.test(text) ||
     /^\)*\(Context trimmed/i.test(text);
   const firstUser = inventory.items.find(
     (item) =>
@@ -2560,6 +2652,7 @@ export function apply(ctx, config = {}) {
       ? autoTrim.enabled
       : config.takeOverOfficialAuto !== false;
   const autoCooldowns = new Map();
+  const autoReminders = new Map();
 
   // 1) 运行时关掉官方自动压缩：配置树解析后把 compaction-basic 的 config.auto 改成 false。
   //    幂等：同一棵树（WeakSet）或已经是 auto:false 的行不再改、不再记回执。
@@ -2624,6 +2717,12 @@ export function apply(ctx, config = {}) {
       if (!event || event.type !== 'turn/end') return;
       if (!session || typeof session.id !== 'string') return;
       if (Date.now() - (autoCooldowns.get(session.id) ?? 0) < AUTO_COOLDOWN_MS) return;
+      // 提醒先发：它只看「还没到触发线」的那一段，和裁剪互不干扰。
+      try {
+        maybeRemind(ctx, session, autoTrim, autoReminders);
+      } catch (error) {
+        ctx.logger?.warn?.(`[context-compactor] 阈值提醒失败：${error?.message ?? error}`);
+      }
       setImmediate(() => {
         maybeAutoTrim(ctx, root, session, autoTrim, autoCooldowns).catch((error) => {
           ctx.logger?.warn?.(`[context-compactor] auto trim failed: ${error?.message ?? error}`);
@@ -2649,6 +2748,7 @@ export function apply(ctx, config = {}) {
       ? `（原 ${(autoTrim.targetClampFrom * 100).toFixed(1)}% 高于触发线 ${(autoTrim.threshold * 100).toFixed(1)}%，已夹取）`
       : '';
     ctx.logger?.info?.(`context-compactor: 已注册 ${tools.map((tool) => tool.name).join(', ')}；shadow 目录 ${root}；官方自动压缩 ${takeover ? '已接管' : '未接管'}；自动裁剪 ${autoTrim.enabled ? `阈值 ${(autoTrim.threshold * 100).toFixed(1)}% → 目标 ${(autoTrim.target * 100).toFixed(1)}%${clampText}（单次上限 ${(autoTrim.releaseCap * 100).toFixed(1)}%，overCap ${autoTrim.overCapPolicy}；摘要 ${autoTrim.summary ? `模型（${autoTrim.summaryProvider && autoTrim.summaryModel ? `${autoTrim.summaryProvider}/${autoTrim.summaryModel}` : '跟随会话路由/便宜型号'}，超时 ${Math.round(autoTrim.summaryTimeoutMs / 1000)}s）` : '仅规则'}）` : '关闭'}；跨会话 ${crossSessionAccess}；保留 ${retention.maxPerSession > 0 ? `每会话 ${retention.maxPerSession} 份` : '份数不限'} / ${retention.maxAgeDays > 0 ? `${retention.maxAgeDays} 天` : '天数不限'} / ${retention.maxTotalBytes > 0 ? `${Math.round(retention.maxTotalBytes / 1024 / 1024)}MB` : '总量不限'}`);
+    ctx.logger?.info?.(`context-compactor: 阈值提醒 ${autoTrim.remindAt > 0 ? `${(autoTrim.remindAt * 100).toFixed(1)}%（冷却 ${Math.round(autoTrim.remindCooldownMs / 60000)} 分钟）` : '关闭'}`);
   } catch {
     // 日志失败不影响工具注册。
   }
