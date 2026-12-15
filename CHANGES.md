@@ -15,6 +15,7 @@
   提醒文案第⑤件与 `REMIND_TEXT_DEFAULT` 都加了一句：用标记包起来。
 - shadow 里记 `memo: { turn, chars, carried }`，事后能查这段是留下来的还是搬过来的。
 - 测试：新增 `test/memo.test.mjs` 3 条（认标记 / 停在它前面 / 裁过它时整段搬），全量 **77 条通过**。
+- 所有保留项都能自己改：`autoTrimKeepHead`（留几条开场）、`memoMarker` / `memoGuard`（认不认她的备忘）、`autoTrimTargetRatio`（压到几成）、`remindAt` / `remindText`（提醒线和文案）全在 `cordis.patch.yml` 里，见 README「想改的地方」。
 
 ---
 
