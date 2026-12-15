@@ -458,9 +458,11 @@ test('模型失败时退回规则摘要，裁剪照常进行', async (t) => {
     .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
     .at(-1);
   const text = replacement.data.content[0].text;
-  for (const heading of ['任务目标', '用户的关键要求/约束', '已完成', '当前进度', '未完成', '涉及文件']) {
-    assert.match(text, new RegExp(`## ${heading.replace('/', '\\/')}`), `兜底摘要缺「${heading}」`);
+  // 默认是聊天风格（chat）：兜底摘要留关系、情绪、原话，不写工作进度和文件。
+  for (const heading of ['这段从哪开始', '他说过的要紧话', '我说过的', '聊到哪儿', '原话']) {
+    assert.match(text, new RegExp(`## ${heading}`), `兜底摘要缺「${heading}」`);
   }
+  assert.doesNotMatch(text, /## 任务目标/, '聊天风格不该出现工作汇报的段落');
   const inspect = await registered.get('context_inspect').execute({}, { agent: { session } });
   assert.match(inspect.report, /规则兜底（mock llm 不可用）/);
 });

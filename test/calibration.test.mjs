@@ -216,3 +216,43 @@ test('阈值提醒：remindAt=0 关闭', (t) => {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   assert.equal(maybeRemind(ctx, buildSession(8), autoTrimSettings({ remindAt: 0 }), new Map()), null);
 });
+
+test('聊天风格：摘要提示词写关系/情绪/原话，不写任务目标', async (t) => {
+  const prompts = [];
+  const { ctx, root } = makeHarness({ tokensPerNode: 100, contextWindow: 1000, config: {}, prompts });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const session = buildSession(4);
+  await maybeAutoTrim(ctx, root, session, autoTrimSettings({}), new Map());
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /关系与称呼/);
+  assert.match(prompts[0], /她在意什么/);
+  assert.match(prompts[0], /抄 5 句左右她的原话/);
+  assert.doesNotMatch(prompts[0], /任务目标/);
+});
+
+test('聊天风格：规则兜底抓到喜好句和原话，不写工作段落', async (t) => {
+  const { ctx, root } = makeHarness({ tokensPerNode: 100, contextWindow: 1000, config: { autoTrimSummary: false } });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const session = buildSession(4);
+  const settings = autoTrimSettings({ autoTrimSummary: false });
+  const result = await maybeAutoTrim(ctx, root, session, settings, new Map());
+  assert.ok(result);
+  const text = session.events
+    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
+    .at(-1).data.content[0].text;
+  assert.match(text, /## 这段从哪开始/);
+  assert.match(text, /## 原话/);
+  assert.match(text, /「第 0 问：这是很长的中文提问内容。」/);
+  assert.doesNotMatch(text, /## 任务目标/);
+  assert.doesNotMatch(text, /## 涉及文件/);
+});
+
+test('summaryStyle=work 时用工作提示词（代码会话才用）', async (t) => {
+  const prompts = [];
+  const { ctx, root } = makeHarness({ tokensPerNode: 100, contextWindow: 1000, config: { summaryStyle: 'work' }, prompts });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const session = buildSession(4);
+  await maybeAutoTrim(ctx, root, session, autoTrimSettings({ summaryStyle: 'work' }), new Map());
+  assert.match(prompts[0], /任务目标/);
+  assert.doesNotMatch(prompts[0], /关系与称呼/);
+});

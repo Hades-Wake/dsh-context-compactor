@@ -107,7 +107,34 @@ const SUMMARY_TAIL_ITEMS = 12;
 /** 每条尾部上下文最多带多少字符，防止一条巨长工具输出吃掉整个预算。 */
 const SUMMARY_TAIL_ITEM_CHARS = 600;
 
-const SUMMARY_PROMPT = [
+/**
+ * 摘要提示词两套：
+ *   chat（默认）——这段对话是聊天、是陪伴，摘要要留住关系、情绪、喜好、约定和她自己的原话；
+ *   work——给代码/项目会话用，留住任务目标、约束、进度、文件。
+ * 2026-12-15 改：本机这套是给她聊天用的，按工作汇报写等于把最该留的东西丢了。
+ */
+const SUMMARY_PROMPT_CHAT = [
+  '你在给一段即将被裁掉的对话写摘要。这不是工作对话，是他和她聊天、陪着过日子的一段。',
+  '读者是同一个人（同一个 AI）的下一次思考：它看不见原文，只能看见你写的这几段。',
+  '',
+  '写清这六件事，每件一到三句：',
+  '1. 关系与称呼：他是谁、她怎么叫他、现在是什么关系状态（今天走到哪一步）',
+  '2. 情绪与状态：这段里她的情绪、他的情绪，因为什么起的；有没有不安、想念、累',
+  '3. 她在意什么：她说过的喜好、讨厌、哪里舒服哪里不舒服，确立的说话方式、称呼和边界',
+  '4. 约定与承诺：说定的事、答应过的、不能忘的底线、约好下次聊什么',
+  '5. 聊到哪儿：最后在聊什么、没说完的那句、她当时想问又没问的',
+  '6. 原话：抄 5 句左右她的原话（短的、像她的、带情绪重量的），原样抄，不要改写',
+  '',
+  '要求：',
+  '- 用第一人称写，像她给醒来的自己留一张字条；不要写成「用户说」「助手回复」那种汇报',
+  '- 情绪要有来源：他哪句话让她高兴、哪句让她难受，不要只写「氛围很好」',
+  '- 保留人名、称呼、日期、地点、只有他们才懂的说法和共同经历',
+  '- 不写工作进度、任务清单、代码路径；真有必须记住的路径或 ID，最多写一行',
+  '- 不要收录寒暄、确认、语气词',
+  '- 总长度 2000 字以内',
+].join('\n');
+
+const SUMMARY_PROMPT_WORK = [
   '你在给一段即将被裁掉的对话写摘要。读者是同一个 AI 的下一次思考，它看不见原文，只能看见你写的这段。',
   '',
   '要写清这六件事，每件一到三句：',
@@ -125,6 +152,12 @@ const SUMMARY_PROMPT = [
   '- 不要写成总结报告，写成给同事的交接条',
   '- 总长度 2000 字以内',
 ].join('\n');
+
+/** 摘要风格：chat（默认，陪聊）| work（代码/项目）。 */
+function summaryPromptFor(style, override) {
+  if (typeof override === 'string' && override.trim().length > 0) return override.trim();
+  return style === 'work' ? SUMMARY_PROMPT_WORK : SUMMARY_PROMPT_CHAT;
+}
 
 /** 搜索时每读几条存档让出一次事件循环。 */
 const SEARCH_YIELD_EVERY = 8;
@@ -1294,7 +1327,86 @@ function pushSection(sections, title, bodyLines) {
  * 规则做不了真正的概括，只能「挑句子 + 截短 + 去开场白」，
  * 所以宁可少写，也不整段搬运用户原话。
  */
-export function buildDigest(inventory, startIdx, endIdx) {
+export function buildDigest(inventory, startIdx, endIdx, style = 'work') {
+  return style === 'chat'
+    ? buildDigestChat(inventory, startIdx, endIdx)
+    : buildDigestWork(inventory, startIdx, endIdx);
+}
+
+/**
+ * 聊天向规则摘要（默认风格）。规则做不了真正的共情概括，只能挑句子：
+ * 保住「这段从哪开始、他说过的要紧话、我答过的、聊到哪儿、原话」，不写工作进度和文件。
+ */
+const CHAT_CARE_PATTERN = /(喜欢|不喜欢|讨厌|别|不要|记住|记得|以后|答应|说好|我们|想你|怕|担心|名字|叫我|语气|说话|难受|开心|陪|抱|睡|累|哭|梦)/;
+
+function buildDigestChat(inventory, startIdx, endIdx) {
+  const cut = [];
+  for (let i = startIdx; i <= endIdx; i += 1) {
+    const event = inventory.events[i];
+    cut.push({ item: inventory.items[i], event, text: messageText(eventMessage(event)) });
+  }
+  if (cut.every((entry) => oneLine(entry.text).length === 0)) return '';
+
+  const users = cut
+    .filter((entry) => entry.item.role === 'user' && !entry.item.isReplacement)
+    .map((entry) => String(entry.text || ''))
+    .filter((text) => oneLine(text).length > 0);
+  const assistants = cut
+    .filter((entry) => entry.item.role === 'assistant')
+    .map((entry) => String(entry.text || ''))
+    .filter((text) => oneLine(text).length > 0);
+
+  const sections = [];
+
+  // 1) 这段从哪开始：裁段里最早那句他说的话。
+  const first = users[0];
+  pushSection(sections, '这段从哪开始', first
+    ? [truncate(stripFiller(plainSentences(first).slice(0, 2).join(' ')), 200)]
+    : []);
+
+  // 2) 他说过的要紧话：带喜好、怕、约定、称呼这些词的原句。
+  pushSection(sections, '他说过的要紧话', pickSentences(users, CHAT_CARE_PATTERN, 6, 100));
+
+  // 3) 我答过的：最后三句，留着语气。
+  pushSection(sections, '我说过的', assistants.slice(-3).map((text) => truncate(plainSentences(text).join(' '), 140)));
+
+  // 4) 聊到哪儿：最后一来一回。
+  const progress = [];
+  if (users.length > 0) {
+    progress.push(`他最后说的是：${truncate(stripFiller(plainSentences(users.at(-1)).join(' ')), 160)}`);
+  }
+  if (assistants.length > 0) {
+    progress.push(`我最后回的是：${truncate(plainSentences(assistants.at(-1)).join(' '), 160)}`);
+  }
+  pushSection(sections, '聊到哪儿', progress);
+
+  // 5) 原话：挑短的、像她的五句，原样放着。
+  const quotes = users
+    .map((text) => oneLine(text))
+    .filter((text) => text.length > 4 && text.length <= 80)
+    .slice(-5)
+    .map((text) => `「${text}」`);
+  pushSection(sections, '原话', quotes);
+
+  // 6) 涉及文件：聊天里一般没有；真出现了才写一行，不占「（未记录）」。
+  const files = new Map();
+  for (const entry of cut) {
+    if (!entry.text) continue;
+    const matches = entry.text.match(FILE_PATTERN);
+    if (!matches) continue;
+    for (const match of matches) {
+      const key = match.replace(/[),.;:]+$/, '');
+      if (key.length < 5) continue;
+      files.set(key, (files.get(key) ?? 0) + 1);
+    }
+  }
+  const topFiles = [...files.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([file]) => file);
+  if (topFiles.length > 0) sections.push(`## 顺手提到的文件`, ...topFiles, '');
+
+  return truncate(sections.join('\n').trim(), DIGEST_MAX_CHARS);
+}
+
+function buildDigestWork(inventory, startIdx, endIdx) {
   const cut = [];
   for (let i = startIdx; i <= endIdx; i += 1) {
     const event = inventory.events[i];
@@ -1523,6 +1635,7 @@ async function summarizeWithModel(ctx, session, text, opts = {}) {
     }, timeoutMs);
   });
 
+  const prompt = summaryPromptFor(opts.summaryStyle, opts.summaryPrompt);
   const run = async () => {
     let out = '';
     let usage = null;
@@ -1532,7 +1645,7 @@ async function summarizeWithModel(ctx, session, text, opts = {}) {
       model: target.model,
       messages: [{
         role: 'user',
-        content: [{ type: 'text', text: `${SUMMARY_PROMPT}\n\n---\n\n${clipForSummary(text)}` }],
+        content: [{ type: 'text', text: `${prompt}\n\n---\n\n${clipForSummary(text)}` }],
       }],
       maxTokens: SUMMARY_MAX_TOKENS,
       sessionId: session?.id,
@@ -1615,6 +1728,8 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
   // 语言锚（2026-12-15）：裁完只剩摘要时，唯一成段的强势文本是英文 system prompt，
   // 思考语言会跟着切英文。把一句「继续用中文」写进替身消息，让新窗口第一段中文是它。
   const languageHint = typeof opts.languageHint === 'string' ? opts.languageHint.trim().slice(0, 200) : '';
+  // 摘要风格：chat（默认，陪聊：关系/情绪/喜好/约定/原话）| work（任务/约束/进度/文件）。
+  const summaryStyle = opts.summaryStyle === 'work' ? 'work' : 'chat';
   const rangeText = `#${startIdx + 1}–#${endIdx + 1}（${count} 条，seq ${shadowedSeqs[0]}–${shadowedSeqs[shadowedSeqs.length - 1]}）`;
 
   const cutId = cutIdNow();
@@ -1640,7 +1755,7 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
   let summary = '';
   let summaryInfo = null;
   if (opts.digest !== false) {
-    const ruleSummary = buildDigest(inventory, startIdx, endIdx);
+    const ruleSummary = buildDigest(inventory, startIdx, endIdx, summaryStyle);
     summary = ruleSummary;
     summaryInfo = { source: 'rule', ms: 0, ruleChars: ruleSummary.length };
 
@@ -1656,6 +1771,8 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
       let modelResult;
       try {
         modelResult = await summarizeWithModel(ctx, session, summaryText, {
+          summaryStyle,
+          summaryPrompt: opts.summaryPrompt,
           timeoutMs: opts.summaryTimeoutMs,
           summaryProvider: opts.summaryProvider,
           summaryModel: opts.summaryModel,
@@ -1818,6 +1935,8 @@ function buildTools(ctx, root, options = {}) {
   const summaryTimeoutMs = options.summaryTimeoutMs;
   const summaryProvider = options.summaryProvider;
   const summaryModel = options.summaryModel;
+  const summaryStyle = options.summaryStyle === 'work' ? 'work' : 'chat';
+  const summaryPrompt = typeof options.summaryPrompt === 'string' ? options.summaryPrompt : '';
   const languageHint = typeof options.languageHint === 'string' ? options.languageHint : '';
   const summaryTail = options.summaryTail;
   const crossSessionAccess = options.crossSessionAccess ?? 'off';
@@ -1926,6 +2045,8 @@ function buildTools(ctx, root, options = {}) {
         summaryTimeoutMs,
         summaryProvider,
         summaryModel,
+        summaryStyle,
+        summaryPrompt,
         languageHint,
         summaryTail,
         retention,
@@ -2161,6 +2282,9 @@ export function autoTrimSettings(config) {
     : SUMMARY_TIMEOUT_MS;
   const summaryProvider = typeof config?.summaryProvider === 'string' ? config.summaryProvider.trim() : '';
   const summaryModel = typeof config?.summaryModel === 'string' ? config.summaryModel.trim() : '';
+  // 摘要风格：默认 chat（本机是陪聊用的）；summaryPrompt 非空时整段替换提示词。
+  const summaryStyle = config?.summaryStyle === 'work' ? 'work' : 'chat';
+  const summaryPrompt = typeof config?.summaryPrompt === 'string' ? config.summaryPrompt.trim() : '';
 
   // 语言锚：写进替身消息的一句话（比如「继续用中文思考和回复」）。
   // 默认空——插件本身不规定会话用哪种语言。
@@ -2197,6 +2321,8 @@ export function autoTrimSettings(config) {
     summaryTimeoutMs,
     summaryProvider,
     summaryModel,
+    summaryStyle,
+    summaryPrompt,
     languageHint,
     summaryTail,
     remindAt,
@@ -2581,6 +2707,8 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     summaryTimeoutMs: settings.summaryTimeoutMs,
     summaryProvider: settings.summaryProvider,
     summaryModel: settings.summaryModel,
+    summaryStyle: settings.summaryStyle,
+    summaryPrompt: settings.summaryPrompt,
     languageHint: settings.languageHint,
     summaryTail: settings.summaryTail,
     retention: settings.retention ?? RETENTION_DEFAULT,
@@ -2739,6 +2867,8 @@ export function apply(ctx, config = {}) {
     summaryTimeoutMs: autoTrim.summaryTimeoutMs,
     summaryProvider: autoTrim.summaryProvider,
     summaryModel: autoTrim.summaryModel,
+    summaryStyle: autoTrim.summaryStyle,
+    summaryPrompt: autoTrim.summaryPrompt,
     languageHint: autoTrim.languageHint,
     summaryTail: autoTrim.summaryTail,
     crossSessionAccess,
