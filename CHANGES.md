@@ -1,3 +1,42 @@
+# 0.2.11 提醒终于发得出去：不能在 turn/end 发布途中 append
+
+基线是 0.2.10。轨迹一次就把根因抓出来了：
+
+```
+{"ev":"turn-end","seq":6105,"ratio":0.6781,...}
+{"ev":"remind-error","ratio":0.6781,"error":"session append cannot reenter while another append is being published"}
+```
+
+- 0.2.6 起 `maybeRemind()` 是在 `session/event` 回调里**同步**调 `session.append()`，
+  而此刻 `turn/end` 自己还在发布中，dsh-session 的重入守卫直接拒绝：
+  `cannot reenter while another append is being published`。异常被 `try` 吞掉，
+  只在 UI 日志里留一行 warn，所以外面看就是「一条提醒都没有」。
+- 修法：提醒和裁剪都挪进同一个 `setImmediate()`——等这一轮事件发布结束再 append。
+  自动裁剪本来就是这么做的，所以只有提醒这条路是坏的。
+- 顺序不变：同一轮里先判断提醒（只在 `[remindAt, threshold)` 段带发），再判断裁剪。
+- 轨迹继续留着，`remind` / `remind-error` / `remind-skip` 一眼能看出这次发没发、为什么。
+- 单测直接调 `apply()`（假 session）的调用不再写进真机 `runtime.log`；日志超 4MB 轮转 `.1`。
+- **77 条测试仍全过**（单测里的假 session 没有重入守卫，所以这个 bug 单测抓不到）。
+
+---
+
+# 0.2.10 运行时轨迹：提醒到底发没发，不再靠猜
+
+基线是 0.2.9。现象：会话已经到 67%（过了 65% 提醒线、没到 70% 触发线），
+会话里却一条提醒都没有，而宿主日志只进 UI、不落盘，没法定位。
+
+- 新增 `trace()`：apply 时打开 `~/.dsh/context-compactor/runtime.log`，之后追加 JSONL。
+  - `apply`：这次加载的版本号、enabled / threshold / target / remindAt / 冷却 /
+    remindText 字数 / keepHead / memoGuard / memoMarker / takeover。
+  - `turn-end`：每一轮的 ratio、pressureTokens、contextWindow（或读不到时的错误）。
+  - `remind-skip`：为什么没发（below / past-threshold / cooldown / no-pressure）；
+    `remind` / `remind-error` / `remind-throw`：发了、append 失败、回调里抛了。
+  - `auto-trim-candidate`：压力过触发线、进入自动裁剪判定。
+- 单测不经过 apply，`tracePath` 为 null，不写任何文件；**77 条仍全过**。
+- 行为没改：提醒条件、裁剪口径、备忘保护都和 0.2.9 一样，只是把判断过程记下来。
+
+---
+
 # 0.2.9 裁完留下她自己写的那段：开场导入 + 她的备忘录
 
 基线是 0.2.8。本人要的不是「摘要写得像她」，而是**裁完窗口里能看到她自己写的字**——

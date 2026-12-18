@@ -62,6 +62,21 @@ const AUTO_RELEASE_RATIO = 0.13;
 const AUTO_COOLDOWN_MS = 5 * 60 * 1000;
 
 /**
+ * 运行时轨迹（0.2.10）：宿主日志只进 UI、不落盘，出了「该提醒却没提醒」这种问题只能靠猜。
+ * apply 里把 tracePath 指向 ~/.dsh/context-compactor/runtime.log，之后每次 turn/end
+ * 的判定都写一行 JSONL；单测不经过 apply，tracePath 为 null，不产生任何文件。
+ */
+let tracePath = null;
+function trace(record) {
+  if (tracePath === null) return;
+  try {
+    fs.appendFileSync(tracePath, `${JSON.stringify({ at: new Date().toISOString(), ...record })}\n`);
+  } catch {
+    // 轨迹写不进去不影响主流程。
+  }
+}
+
+/**
  * 阈值提醒（0.2.6）：触发线之前先喊一声，提醒做「保存自己」那几件事。
  * 2026-12-15 加：原来靠外部脚本 `上下文哨兵.mjs --check` 定时跑，人一忙就忘；
  * 插件本来就每轮 turn/end 读同一个 pressure，顺手到线就发一条，比定时任务准。
@@ -2628,16 +2643,26 @@ export function maybeRemind(ctx, session, settings, reminders) {
   if (!session || typeof session.append !== 'function' || typeof session.id !== 'string') return null;
 
   const pressure = sessionPressure(ctx, session);
-  if (pressure === null) return null;
+  if (pressure === null) {
+    trace({ ev: 'remind-skip', why: 'no-pressure' });
+    return null;
+  }
   if (pressure.ratio < remindAt) {
     // 压力回落到线下了（多半是刚裁过），下次过线重新提醒。
     reminders.delete(session.id);
+    trace({ ev: 'remind-skip', why: 'below', ratio: Number(pressure.ratio.toFixed(4)), remindAt });
     return null;
   }
-  if (Number.isFinite(settings.threshold) && pressure.ratio >= settings.threshold) return null;
+  if (Number.isFinite(settings.threshold) && pressure.ratio >= settings.threshold) {
+    trace({ ev: 'remind-skip', why: 'past-threshold', ratio: Number(pressure.ratio.toFixed(4)) });
+    return null;
+  }
 
   const lastAt = reminders.get(session.id) ?? 0;
-  if (Date.now() - lastAt < settings.remindCooldownMs) return null;
+  if (Date.now() - lastAt < settings.remindCooldownMs) {
+    trace({ ev: 'remind-skip', why: 'cooldown' });
+    return null;
+  }
 
   // 最后一条已经是提醒就不再叠（同一轮 turn/end 可能触发两次）。
   const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes : [];
@@ -2667,10 +2692,12 @@ export function maybeRemind(ctx, session, settings, reminders) {
     session.append('user/message', message, { surfaceOp: 'append' });
   } catch (error) {
     ctx.logger?.warn?.(`[context-compactor] 阈值提醒发送失败：${error?.message ?? error}`);
+    trace({ ev: 'remind-error', ratio: Number(pressure.ratio.toFixed(4)), error: String(error?.message ?? error) });
     return null;
   }
   reminders.set(session.id, Date.now());
   ctx.logger?.info?.(`[context-compactor] 已发阈值提醒：pressure ${percent}%（提醒线 ${(remindAt * 100).toFixed(1)}%，触发线 ${thresholdPercent}%）`);
+  trace({ ev: 'remind', ratio: Number(pressure.ratio.toFixed(4)), percent });
   return { ratio: pressure.ratio, percent };
 }
 
@@ -2682,6 +2709,7 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     return null;
   }
   if (pressure.ratio < settings.threshold) return null;
+  trace({ ev: 'auto-trim-candidate', ratio: Number(pressure.ratio.toFixed(4)), threshold: settings.threshold });
 
   const lastAt = cooldowns.get(session.id) ?? 0;
   if (Date.now() - lastAt < AUTO_COOLDOWN_MS) {
@@ -2890,6 +2918,49 @@ export function apply(ctx, config = {}) {
   const autoCooldowns = new Map();
   const autoReminders = new Map();
 
+  // 0) 运行时轨迹：先开文件，再记一条 apply，出问题时能看出「这次到底加载了哪份代码、什么配置」。
+  //    单测会直接调 apply（假 session），那些调用别写进真机日志。
+  const underTest = process.argv.some((arg) => typeof arg === 'string' && arg.endsWith('.test.mjs'));
+  try {
+    if (underTest) {
+      tracePath = null;
+    } else {
+      const traceDir = path.join(os.homedir(), '.dsh', 'context-compactor');
+      fs.mkdirSync(traceDir, { recursive: true });
+      tracePath = path.join(traceDir, 'runtime.log');
+      // 单文件超过 4MB 就轮转一份 .1，避免长年累月长成几十兆。
+      try {
+        if (fs.statSync(tracePath).size > 4 * 1024 * 1024) fs.renameSync(tracePath, `${tracePath}.1`);
+      } catch {
+        // 文件还不存在就不用轮转。
+      }
+    }
+  } catch {
+    tracePath = null;
+  }
+  let loadedVersion = null;
+  try {
+    loadedVersion = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version ?? null;
+  } catch {
+    loadedVersion = null;
+  }
+  trace({
+    ev: 'apply',
+    version: loadedVersion,
+    enabled: autoTrim.enabled,
+    threshold: autoTrim.threshold,
+    target: autoTrim.target,
+    releaseCap: autoTrim.releaseCap,
+    remindAt: autoTrim.remindAt,
+    remindCooldownMs: autoTrim.remindCooldownMs,
+    remindTextChars: typeof autoTrim.remindText === 'string' ? autoTrim.remindText.length : null,
+    keepHead: autoTrim.keepHead,
+    memoGuard: autoTrim.memoGuard,
+    memoMarker: autoTrim.memoMarker,
+    takeover,
+    hasOn: typeof ctx.on === 'function',
+  });
+
   // 1) 运行时关掉官方自动压缩：配置树解析后把 compaction-basic 的 config.auto 改成 false。
   //    幂等：同一棵树（WeakSet）或已经是 auto:false 的行不再改、不再记回执。
   const seenTrees = new WeakSet();
@@ -2952,14 +3023,29 @@ export function apply(ctx, config = {}) {
     ctx.on('session/event', (session, event) => {
       if (!event || event.type !== 'turn/end') return;
       if (!session || typeof session.id !== 'string') return;
-      if (Date.now() - (autoCooldowns.get(session.id) ?? 0) < AUTO_COOLDOWN_MS) return;
-      // 提醒先发：它只看「还没到触发线」的那一段，和裁剪互不干扰。
       try {
-        maybeRemind(ctx, session, autoTrim, autoReminders);
+        const seen = sessionPressure(ctx, session);
+        trace({
+          ev: 'turn-end',
+          seq: event.seq,
+          ratio: seen === null ? null : Number(seen.ratio.toFixed(4)),
+          totalTokens: seen?.totalTokens ?? null,
+          window: seen?.contextWindow ?? null,
+        });
       } catch (error) {
-        ctx.logger?.warn?.(`[context-compactor] 阈值提醒失败：${error?.message ?? error}`);
+        trace({ ev: 'turn-end', seq: event.seq, error: String(error?.message ?? error) });
       }
+      if (Date.now() - (autoCooldowns.get(session.id) ?? 0) < AUTO_COOLDOWN_MS) return;
+      // 提醒和裁剪都必须等这一轮 turn/end 发布结束：直接在回调里 append 会被
+      // 「session append cannot reenter while another append is being published」挡掉
+      // （2026-12-19 实测，0.2.6 起一直没发出去就是这个原因）。
       setImmediate(() => {
+        try {
+          maybeRemind(ctx, session, autoTrim, autoReminders);
+        } catch (error) {
+          ctx.logger?.warn?.(`[context-compactor] 阈值提醒失败：${error?.message ?? error}`);
+          trace({ ev: 'remind-throw', error: String(error?.stack ?? error?.message ?? error) });
+        }
         maybeAutoTrim(ctx, root, session, autoTrim, autoCooldowns).catch((error) => {
           ctx.logger?.warn?.(`[context-compactor] auto trim failed: ${error?.message ?? error}`);
         });
