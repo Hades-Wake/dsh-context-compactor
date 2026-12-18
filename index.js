@@ -3115,6 +3115,9 @@ export function apply(ctx, config = {}) {
     keepHead: autoTrim.keepHead,
     memoGuard: autoTrim.memoGuard,
     memoMarker: autoTrim.memoMarker,
+    // 0.2.18 起：apply 行带这个字段就能确认「加载的是不是新代码」——
+    // 只有版本号不够，版本号读的是 package.json，代码可能还是旧的。
+    memoMinChars: autoTrim.memoMinChars,
     takeover,
     hasOn: typeof ctx.on === 'function',
   });
