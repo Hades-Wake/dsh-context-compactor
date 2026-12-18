@@ -197,3 +197,16 @@ test('findMemo：句子中间的引用、正文太短的空壳都不算', () => 
     assert.equal(findMemo(inventory, '【留存备忘】'), null, `不该认：${text}`);
   }
 });
+
+test('findMemo：正文里的路径/半截括号不能把备忘截断', () => {
+  const body = '这段我自己写：他说的那句我记住了，先不改。原文在 [/tmp/x.log] 里，路径不是结尾标记。';
+  const text = `【留存备忘】\n${body}\n【/留存备忘】`;
+  const inventory = {
+    items: [{ index: 1, turn: 1, role: 'assistant' }],
+    events: [{ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } }],
+  };
+  const memo = findMemo(inventory, '【留存备忘】');
+  assert.ok(memo);
+  assert.match(memo.text, /路径不是结尾标记/);
+  assert.doesNotMatch(memo.text, /【\/留存备忘】/);
+});
