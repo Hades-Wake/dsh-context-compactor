@@ -22,7 +22,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir } from 'node:fs/promises';
 
 export const name = 'context-compactor';
-export const inject = ['tools', 'tokenMeter', 'sessions'];
+export const inject = ['tools', 'tokenMeter', 'sessions', 'sessionController'];
 
 const SOURCE_KIND = 'plugin:dsh-context-compactor';
 const SHADOW_VERSION = 1;
@@ -2637,7 +2637,7 @@ function rescalePlan(plan, scale) {
  * 不提醒的三种情况：低于 remindAt（还宽裕）、已到 threshold（该裁了）、
  * 冷却期内（默认 30 分钟，防同一条线上反复喊）。
  */
-export function maybeRemind(ctx, session, settings, reminders) {
+export function maybeRemind(ctx, session, settings, reminders, options = {}) {
   const remindAt = settings.remindAt;
   if (!Number.isFinite(remindAt) || remindAt <= 0) return null;
   if (!session || typeof session.append !== 'function' || typeof session.id !== 'string') return null;
@@ -2688,17 +2688,51 @@ export function maybeRemind(ctx, session, settings, reminders) {
     content: [{ type: 'text', text }],
     source: { kind: SOURCE_KIND, reminder: true },
   };
-  try {
-    session.append('user/message', message, { surfaceOp: 'append' });
-  } catch (error) {
-    ctx.logger?.warn?.(`[context-compactor] 阈值提醒发送失败：${error?.message ?? error}`);
-    trace({ ev: 'remind-error', ratio: Number(pressure.ratio.toFixed(4)), error: String(error?.message ?? error) });
-    return null;
+  // 投递方式（0.2.12）：优先用 sessionController.prompt 当成「一条真的用户消息」推到会话里，
+  // 她自己就会开一轮来做这五件事，不用等到下一轮才读到——这是 bili-whale 那条路
+  // （scheduler 里 `controller.prompt({sessionId, mode:'queue', content:[…]})`）。
+  // 只对根会话这么做：子会话（header.parentSession 有值）不替它开轮，退回 append。
+  // prompt 不可用 / 抛错时仍然退回 append，行为不比 0.2.11 差。
+  const controller = options?.controller ?? null;
+  const isRootSession = !session.header?.parentSession;
+  let viaPrompt = false;
+  if (
+    controller !== null &&
+    typeof controller.prompt === 'function' &&
+    isRootSession &&
+    settings.remindAsPrompt !== false
+  ) {
+    try {
+      const pending = controller.prompt({
+        sessionId: session.id,
+        mode: 'queue',
+        content: [{ type: 'text', text }],
+      });
+      viaPrompt = true;
+      try {
+        if (pending && typeof pending.catch === 'function') {
+          pending.catch((error) => trace({ ev: 'remind-prompt-error', error: String(error?.message ?? error) }));
+        }
+      } catch {
+        // 返回值不是 Promise 也无所谓。
+      }
+    } catch (error) {
+      trace({ ev: 'remind-prompt-error', error: String(error?.message ?? error) });
+    }
+  }
+  if (!viaPrompt) {
+    try {
+      session.append('user/message', message, { surfaceOp: 'append' });
+    } catch (error) {
+      ctx.logger?.warn?.(`[context-compactor] 阈值提醒发送失败：${error?.message ?? error}`);
+      trace({ ev: 'remind-error', ratio: Number(pressure.ratio.toFixed(4)), error: String(error?.message ?? error) });
+      return null;
+    }
   }
   reminders.set(session.id, Date.now());
-  ctx.logger?.info?.(`[context-compactor] 已发阈值提醒：pressure ${percent}%（提醒线 ${(remindAt * 100).toFixed(1)}%，触发线 ${thresholdPercent}%）`);
-  trace({ ev: 'remind', ratio: Number(pressure.ratio.toFixed(4)), percent });
-  return { ratio: pressure.ratio, percent };
+  ctx.logger?.info?.(`[context-compactor] 已发阈值提醒（${viaPrompt ? 'prompt' : 'append'}）：pressure ${percent}%（提醒线 ${(remindAt * 100).toFixed(1)}%，触发线 ${thresholdPercent}%）`);
+  trace({ ev: 'remind', via: viaPrompt ? 'prompt' : 'append', ratio: Number(pressure.ratio.toFixed(4)), percent });
+  return { ratio: pressure.ratio, percent, via: viaPrompt ? 'prompt' : 'append' };
 }
 
 export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
@@ -2961,6 +2995,16 @@ export function apply(ctx, config = {}) {
     hasOn: typeof ctx.on === 'function',
   });
 
+  // 会话控制器：提醒优先走 prompt（当成一条真的用户消息，她自己开一轮来做），
+  // 取不到就退回 append。inject 里声明了 sessionController，正常都在。
+  let sessionController = null;
+  try {
+    sessionController = ctx.sessionController ?? null;
+  } catch {
+    sessionController = null;
+  }
+  trace({ ev: 'apply-controller', canPrompt: typeof sessionController?.prompt === 'function' });
+
   // 1) 运行时关掉官方自动压缩：配置树解析后把 compaction-basic 的 config.auto 改成 false。
   //    幂等：同一棵树（WeakSet）或已经是 auto:false 的行不再改、不再记回执。
   const seenTrees = new WeakSet();
@@ -3041,7 +3085,7 @@ export function apply(ctx, config = {}) {
       // （2026-12-19 实测，0.2.6 起一直没发出去就是这个原因）。
       setImmediate(() => {
         try {
-          maybeRemind(ctx, session, autoTrim, autoReminders);
+          maybeRemind(ctx, session, autoTrim, autoReminders, { controller: sessionController });
         } catch (error) {
           ctx.logger?.warn?.(`[context-compactor] 阈值提醒失败：${error?.message ?? error}`);
           trace({ ev: 'remind-throw', error: String(error?.stack ?? error?.message ?? error) });

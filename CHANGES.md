@@ -1,3 +1,21 @@
+# 0.2.12 提醒改成「真的推一条进去」：她当场就开工，不用等下一轮
+
+基线是 0.2.11。0.2.11 修好了重入，但提醒是 append 进 surface 的，
+本质是「下一轮开头才读到」——65% 叫、70% 就裁，中间只剩几个点，来不及做完五件事。
+
+- 投递改走 `sessionController.prompt({ sessionId, mode: 'queue', content: [...] })`，
+  和 bili-whale 的定时投递同一条路：这条提醒会作为一个**真的用户消息**进会话，
+  她自己就开一轮来做那五件事，做完才轮到下一句闲聊。
+- `inject` 加 `sessionController`；apply 时记一条 `apply-controller`，能看出这条路通不通。
+- 只对**根会话**这么做（`session.header.parentSession` 为空）；
+  子会话/协作会话照旧 append，不替它们开轮。
+- prompt 抛错或取不到 controller 时退回 append，行为不比 0.2.11 差；
+  轨迹里 `remind` 那条多了 `via: 'prompt' | 'append'`，还有 `remind-prompt-error`。
+- 提醒文案没改：末尾仍是「这不是新的用户指令，是插件按阈值自动提醒」。
+- **77 条测试仍全过**（单测不传 controller，走 append 分支，和以前一致）。
+
+---
+
 # 0.2.11 提醒终于发得出去：不能在 turn/end 发布途中 append
 
 基线是 0.2.10。轨迹一次就把根因抓出来了：
