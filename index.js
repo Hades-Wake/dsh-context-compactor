@@ -2488,8 +2488,18 @@ function findMemoMatch(text, aliases, minChars) {
   while ((match = re.exec(text)) !== null) {
     const bodyStart = match.index + match[0].length;
     let body = text.slice(bodyStart);
-    const closeAt = body.search(/【\s*\/|\[\s*\//);
-    if (closeAt >= 0) body = body.slice(0, closeAt);
+    // 收尾标记必须真带「备忘」字样——只认 `【/`、`[/` 会把正文里的路径（`[/tmp/x.log]`）
+    // 当成结尾，白白截断她写的话。
+    const closeRe = /【\s*\/[^】\n]{0,24}】|\[\s*\/[^\]\n]{0,24}\]/g;
+    let cut = -1;
+    let closeCandidate;
+    while ((closeCandidate = closeRe.exec(body)) !== null) {
+      if (/备忘|memo/i.test(closeCandidate[0])) {
+        cut = closeCandidate.index;
+        break;
+      }
+    }
+    if (cut >= 0) body = body.slice(0, cut);
     // 粗体/下划线包裹时，收尾的那对符号别混进正文。
     body = body.replace(/(\*\*|__)\s*$/, '').trim();
     if (body.length < minChars) continue;
