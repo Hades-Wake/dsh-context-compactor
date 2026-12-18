@@ -256,3 +256,56 @@ test('summaryStyle=work 时用工作提示词（代码会话才用）', async (t
   assert.match(prompts[0], /任务目标/);
   assert.doesNotMatch(prompts[0], /关系与称呼/);
 });
+
+test('阈值提醒：有 controller 时走 prompt，当成一条真用户消息推给她', (t) => {
+  const { ctx, root } = makeHarness({ tokensPerNode: 100, contextWindow: 2500, pressureTokens: 1700 });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const session = buildSession(8);
+  const calls = [];
+  const controller = { prompt(request) { calls.push(request); return Promise.resolve(); } };
+  const result = maybeRemind(ctx, session, autoTrimSettings({}), new Map(), { controller });
+  assert.ok(result);
+  assert.equal(result.via, 'prompt');
+  assert.equal(calls.length, 1, '只推一次');
+  assert.equal(calls[0].sessionId, session.id);
+  assert.equal(calls[0].mode, 'queue');
+  assert.match(calls[0].content[0].text, /^\[上下文提醒 · 68\.0%\]/);
+  const appended = session.events.filter((event) => event.data?.source?.reminder === true);
+  assert.equal(appended.length, 0, '走 prompt 时不再往 surface 里追加');
+});
+
+test('阈值提醒：子会话（header.parentSession）不替它开轮，退回 append', (t) => {
+  const { ctx, root } = makeHarness({ tokensPerNode: 100, contextWindow: 2500, pressureTokens: 1700 });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const session = buildSession(8);
+  session.header = { id: session.id, parentSession: 'parent-1' };
+  const calls = [];
+  const controller = { prompt(request) { calls.push(request); return Promise.resolve(); } };
+  const result = maybeRemind(ctx, session, autoTrimSettings({}), new Map(), { controller });
+  assert.ok(result);
+  assert.equal(result.via, 'append');
+  assert.equal(calls.length, 0);
+});
+
+test('阈值提醒：prompt 抛错时退回 append，提醒不丢', (t) => {
+  const { ctx, root } = makeHarness({ tokensPerNode: 100, contextWindow: 2500, pressureTokens: 1700 });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const session = buildSession(8);
+  const controller = { prompt() { throw new Error('busy'); } };
+  const result = maybeRemind(ctx, session, autoTrimSettings({}), new Map(), { controller });
+  assert.ok(result);
+  assert.equal(result.via, 'append');
+  const appended = session.events.filter((event) => event.data?.source?.reminder === true);
+  assert.equal(appended.length, 1, 'append 兜住了');
+});
+
+test('阈值提醒：remindAsPrompt=false 时强制走 append', (t) => {
+  const { ctx, root } = makeHarness({ tokensPerNode: 100, contextWindow: 2500, pressureTokens: 1700 });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const session = buildSession(8);
+  const calls = [];
+  const controller = { prompt(request) { calls.push(request); return Promise.resolve(); } };
+  const result = maybeRemind(ctx, session, autoTrimSettings({ remindAsPrompt: false }), new Map(), { controller });
+  assert.equal(result.via, 'append');
+  assert.equal(calls.length, 0);
+});

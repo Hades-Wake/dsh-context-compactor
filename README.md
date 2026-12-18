@@ -190,6 +190,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 - `memoGuard: false`：整套关掉，裁完只留模型摘要。
 - `autoTrimTargetRatio` / `autoTrimThreshold` / `autoTrimReleaseRatio`：压到几成、几成触发、单次最多释放多少。
 - `remindAt` / `remindCooldownMs` / `remindText`：提醒的线、间隔、正文。正文里那段「四件事/五件事」是本机自己写的，换个人用请整段换成你自己的。
+- `remindAsPrompt: false`：提醒不替她开一轮，退回「追加进会话、下一轮才读到」（默认 `true`，走 `sessionController.prompt`）。
 - `summaryStyle` / `summaryPrompt` / `summaryTailItems`：摘要的口径，以及要不要附上裁后的尾巴。
 - `languageHint`：裁完写进替身消息的一句锚（比如「继续用中文」）；留空就不写。
 - `retention`：shadow 存档留多少份 / 多少天 / 多少字节，0 = 不限。
@@ -200,6 +201,9 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 
 - 只支持在当前 agent 会话里调用（需要 `exec.agent.session`）。
 - 自动裁剪只在 `turn/end` 触发；没有全局队列，多会话同时过线时各自冷却。
+- 阈值提醒只在 `[remindAt, threshold)` 这段带里发；一轮直接从 66% 冲到 71% 时只有裁剪、没有提醒。
+- 提醒走 `prompt` 时会真的替她开一轮（花 token）；只对根会话这么做，子会话只追加。
+- 排障看 `~/.dsh/context-compactor/runtime.log`：`apply` / `turn-end` / `remind` / `remind-skip` 一行一条。
 - 并发调用两个 `context_trim` 时，后一个的清单可能过期，会报错而不是静默改错。
 - shadow 搜索是同步读文件，MB 级存档没有索引。
 

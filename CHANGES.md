@@ -1,3 +1,17 @@
+# 0.2.14 补上 remindAsPrompt 开关和四条投递测试
+
+基线是 0.2.13。
+
+- `autoTrimSettings()` 现在真的解析 `remindAsPrompt`（默认 `true`）；之前代码里读它、
+  但设置对象不带这个键，写 `remindAsPrompt: false` 是无效的——测试抓到了这个漏。
+- 新增 4 条测试：prompt 路径（`via: 'prompt'`、不带 `append`、带 `mode: 'queue'`）、
+  子会话退回 append、prompt 抛错退回 append、`remindAsPrompt: false` 强制 append。
+  **全量 81 条通过。**
+- README：可改项加 `remindAsPrompt`；限制里写清「段带 5 个百分点」「prompt 会开一轮」
+  「排障看 runtime.log」。
+
+---
+
 # 0.2.13 控制器改成懒取，不写进 inject
 
 基线是 0.2.12。0.2.12 把 `sessionController` 加进了 `inject`——那是**硬依赖**：

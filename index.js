@@ -2379,6 +2379,9 @@ export function autoTrimSettings(config) {
     remindAt,
     remindCooldownMs,
     remindText,
+    // 0.2.12：提醒优先用 sessionController.prompt 投递（当成一条真的用户消息，她自己开一轮来做）。
+    // 写 false 就退回 append——只在调试/不想被插件起轮时用。
+    remindAsPrompt: config?.remindAsPrompt !== false,
   };
 }
 
