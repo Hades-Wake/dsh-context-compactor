@@ -2430,9 +2430,15 @@ export function findMemo(inventory, marker) {
   const head = typeof marker === 'string' && marker.trim() ? marker.trim() : MEMO_MARKER_DEFAULT;
   const close = head.replace(/^【/, '【/');
   for (let i = items.length - 1; i >= 0; i -= 1) {
+    // 0.2.16：只认「她自己说的一段话」——assistant 消息、且标记在行首。
+    // 2026-12-19 真机踩到：她读了一次 runtime.log，工具结果里出现 memoMarker 字面量，
+    // 旧逻辑把它当成备忘录，stopAt 停在那条工具结果前面——真备忘（第 112 轮）反而被裁走了。
+    if (items[i].role !== 'assistant') continue;
     const text = messageText(eventMessage(events[i]));
-    if (!text || !text.includes(head)) continue;
-    let body = text.slice(text.lastIndexOf(head) + head.length);
+    if (!text) continue;
+    const at = markerAtLineStart(text, head);
+    if (at < 0) continue;
+    let body = text.slice(at + head.length);
     const closeAt = body.indexOf(close);
     if (closeAt >= 0) body = body.slice(0, closeAt);
     body = body.trim();
@@ -2448,6 +2454,18 @@ export function findMemo(inventory, marker) {
     };
   }
   return null;
+}
+
+/** 标记必须在行首（前面只允许空白）——`他说【留存备忘】这词` 不算。返回最后一个合法位置或 -1。 */
+function markerAtLineStart(text, head) {
+  let found = -1;
+  let at = text.indexOf(head);
+  while (at >= 0) {
+    const ok = at === 0 || /\n[ \t]*$/.test(text.slice(Math.max(0, at - 40), at));
+    if (ok) found = at;
+    at = text.indexOf(head, at + head.length);
+  }
+  return found;
 }
 
 /**

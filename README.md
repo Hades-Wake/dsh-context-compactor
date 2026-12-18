@@ -210,3 +210,4 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 ## License
 
 MIT
+- `memoMarker` 只在**她自己说的消息**里认，并且标记必须在行首：工具结果、日志、别人转述里出现这个字符串都不算（0.2.16 修）。所以备忘要写成单独一行 `【留存备忘】`，别写在句子中间。

@@ -145,3 +145,19 @@ test('备忘录太靠前裁不住时：整段原文搬进替身消息，不靠�
   const memoBlock = text.slice(text.indexOf('【我自己写的备忘'), text.indexOf('（以上是我自己写的'));
   assert.doesNotMatch(memoBlock, /【留存备忘】/);
 });
+
+test('findMemo：工具结果里的标记字面量不算备忘，行中间的也不算', () => {
+  const toolEvent = {
+    type: 'tool/result',
+    data: { content: [{ type: 'text', text: '{"ev":"apply","memoMarker":"【留存备忘】","memoGuard":true}' }] },
+  };
+  const assistantEvent = {
+    type: 'assistant/message',
+    data: { message: { role: 'assistant', content: [{ type: 'text', text: '他说【留存备忘】这个词挺绕的' }] } },
+  };
+  const inventory = {
+    items: [{ index: 1, turn: 1, role: 'tool' }, { index: 2, turn: 1, role: 'assistant' }],
+    events: [toolEvent, assistantEvent],
+  };
+  assert.equal(findMemo(inventory, '【留存备忘】'), null, '这两种都不是她自己写的备忘');
+});
