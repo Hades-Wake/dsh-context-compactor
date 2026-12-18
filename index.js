@@ -2693,9 +2693,14 @@ export function maybeRemind(ctx, session, settings, reminders, options = {}) {
   };
   // 投递方式（0.2.12）：优先用 sessionController.prompt 当成「一条真的用户消息」推到会话里，
   // 她自己就会开一轮来做这五件事，不用等到下一轮才读到——这是 bili-whale 那条路
-  // （scheduler 里 `controller.prompt({sessionId, mode:'queue', content:[…]})`）。
+  // （scheduler 里 `controller.prompt({sessionId, mode:'queue', content:[…]}, signal)`）。
   // 只对根会话这么做：子会话（header.parentSession 有值）不替它开轮，退回 append。
-  // prompt 不可用 / 抛错时仍然退回 append，行为不比 0.2.11 差。
+  //
+  // 0.2.15 两个真机坑（runtime.log 抓到的）：
+  //   1) 宿主实现是 `prompt(request, signal)`，第一行就是 `signal.throwIfAborted()`，
+  //      不传 signal 直接 TypeError。这里给一个自己拿着的 AbortController.signal（不会 abort）。
+  //   2) `SessionPromptRequest` 要 `requestId`，不传的话队列里那条没有身份。
+  //   3) prompt 被拒时不能算「提醒发过了」：删掉冷却，立刻退回 append，别让她这一轮空着。
   const controller = options?.controller ?? null;
   const isRootSession = !session.header?.parentSession;
   let viaPrompt = false;
@@ -2706,15 +2711,31 @@ export function maybeRemind(ctx, session, settings, reminders, options = {}) {
     settings.remindAsPrompt !== false
   ) {
     try {
-      const pending = controller.prompt({
-        sessionId: session.id,
-        mode: 'queue',
-        content: [{ type: 'text', text }],
-      });
+      const signal = new AbortController().signal;
+      const pending = controller.prompt(
+        {
+          requestId: randomUUID(),
+          sessionId: session.id,
+          mode: 'queue',
+          content: [{ type: 'text', text }],
+        },
+        signal,
+      );
       viaPrompt = true;
+      reminders.set(session.id, Date.now());
       try {
         if (pending && typeof pending.catch === 'function') {
-          pending.catch((error) => trace({ ev: 'remind-prompt-error', error: String(error?.message ?? error) }));
+          pending.catch((error) => {
+            trace({ ev: 'remind-prompt-error', error: String(error?.message ?? error) });
+            // prompt 没成 → 退回 append，至少下一轮她能看到。
+            try {
+              session.append('user/message', message, { surfaceOp: 'append' });
+              trace({ ev: 'remind', via: 'append-fallback', ratio: Number(pressure.ratio.toFixed(4)), percent });
+            } catch (appendError) {
+              reminders.delete(session.id);
+              trace({ ev: 'remind-error', error: String(appendError?.message ?? appendError) });
+            }
+          });
         }
       } catch {
         // 返回值不是 Promise 也无所谓。
@@ -3027,7 +3048,8 @@ export function apply(ctx, config = {}) {
 
   // 会话控制器：提醒优先走 prompt（当成一条真的用户消息，她自己开一轮来做），
   // 取不到就退回 append。懒取，不写进 inject——服务不在时插件照样加载、工具照样在。
-  trace({ ev: 'apply-controller', canPrompt: typeof resolveSessionController(ctx)?.prompt === 'function' });
+  // 注意：apply 那一刻控制器可能还没注册（实测 canPrompt:false，但轮末能取到），
+  // 所以这里不再记 apply-controller，改成每轮 turn-end 记一次真实的可用性。
 
   // 1) 运行时关掉官方自动压缩：配置树解析后把 compaction-basic 的 config.auto 改成 false。
   //    幂等：同一棵树（WeakSet）或已经是 auto:false 的行不再改、不再记回执。
@@ -3099,6 +3121,7 @@ export function apply(ctx, config = {}) {
           ratio: seen === null ? null : Number(seen.ratio.toFixed(4)),
           totalTokens: seen?.totalTokens ?? null,
           window: seen?.contextWindow ?? null,
+          canPrompt: typeof resolveSessionController(ctx)?.prompt === 'function',
         });
       } catch (error) {
         trace({ ev: 'turn-end', seq: event.seq, error: String(error?.message ?? error) });

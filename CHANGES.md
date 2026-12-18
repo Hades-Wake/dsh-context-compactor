@@ -1,3 +1,28 @@
+# 0.2.15 prompt 真投递跑通：要传 signal，要有 requestId，被拒要回落
+
+基线是 0.2.14。0.2.14 是第一次在真机上跑 prompt，`runtime.log` 抓到的原话：
+
+```
+{"ev":"turn-end","seq":6140,"ratio":0.6851,...}
+{"ev":"remind","via":"prompt","ratio":0.6851,"percent":"68.5"}
+{"ev":"remind-prompt-error","error":"Cannot read properties of undefined (reading 'throwIfAborted')"}
+```
+
+对着宿主源码（`packages/api/session-controller/src/index.ts`）核出来的三点：
+
+- `prompt(request, signal)` 第一行就是 `signal.throwIfAborted()`，**不传 signal 直接 TypeError**。
+  现在传一个自己持有的 `new AbortController().signal`（不会 abort，只是占位）。
+- `SessionPromptRequest` 的字段是 `{ requestId, sessionId, mode: 'queue' | 'steer', content, clientTimeZone? }`，
+  之前漏了 `requestId`。补上（`randomUUID()`）。
+- prompt 被拒不能算「提醒发过了」：之前先写了 30 分钟冷却，一失败就整整半小时不再提。
+  现在失败时立刻退回 `append`（`via: 'append-fallback'`），append 也失败才删冷却、下一轮重试。
+- `apply-controller` 那条轨迹删掉——apply 那一刻控制器可能还没注册（实测 `canPrompt:false`，
+  到轮末又能取到），会误导；改成每轮 `turn-end` 里带 `canPrompt`。
+- 测试：prompt 路径补断言（`requestId`、`signal.throwIfAborted` 可调用），
+  新增「异步被拒退回 append」。**82 条全过。**
+
+---
+
 # 0.2.14 补上 remindAsPrompt 开关和四条投递测试
 
 基线是 0.2.13。
