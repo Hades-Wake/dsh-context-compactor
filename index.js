@@ -131,6 +131,11 @@ const SUMMARY_TAIL_ITEM_CHARS = 600;
 const MEMO_MARKER_DEFAULT = '【留存备忘】';
 /** 备忘录能带进替身消息的字数上限（她自己写的，尽量别截，但要有顶）。 */
 const MEMO_MAX_CHARS = 12_000;
+/**
+ * 0.2.18：正文太短的「【留存备忘】见上」不算备忘——那多半是她在引用这个词，
+ * 不是真写了一段。低于这个字数就不当候选（默认 8，够滤掉「见上」「这个词」这类）。
+ */
+const MEMO_MIN_CHARS = 8;
 
 /**
  * 摘要提示词两套：
@@ -2323,6 +2328,9 @@ export function autoTrimSettings(config) {
   const memoGuard = config?.memoGuard !== false;
   const rawMarker = typeof config?.memoMarker === 'string' ? config.memoMarker.trim() : '';
   const memoMarker = rawMarker.length > 0 ? rawMarker.slice(0, 40) : MEMO_MARKER_DEFAULT;
+  // 备忘正文最短字数：低于它就不当备忘（防「【留存备忘】见上」这类引用被误认）。
+  const rawMemoMin = Number(config?.memoMinChars);
+  const memoMinChars = Number.isFinite(rawMemoMin) && rawMemoMin >= 0 ? Math.min(rawMemoMin, 2000) : MEMO_MIN_CHARS;
 
   // 摘要：默认让模型写，超时可调（测试里会压到几十毫秒）。
   const rawSummaryTimeout = Number(config?.summaryTimeoutMs);
@@ -2367,6 +2375,7 @@ export function autoTrimSettings(config) {
     keepHead,
     memoGuard,
     memoMarker,
+    memoMinChars,
     digest: config?.digest !== false,
     summary: config?.autoTrimSummary !== false,
     summaryTimeoutMs,
@@ -2422,50 +2431,71 @@ function sessionPressure(ctx, session) {
  * 没写结尾就取到那条消息末尾。从后往前找——她可能写过好几份，只认最近那份。
  * 返回的是会话里原样的文字，一个字不改。
  */
-export function findMemo(inventory, marker) {
+/**
+ * 0.2.18：不再要求「标记正好顶在行首」。
+ * 真机上她很可能写成 `**【留存备忘】**`、`1. 【留存备忘】`、`> 【留存备忘】`、`[留存备忘]`，
+ * 严格的「行首」判定会把这几类全漏掉，一漏就退回「只留摘要」，窗口里没有她的原话。
+ * 现在：允许行首的列表/标题/引用符号、粗体包裹、冒号；另外认几种同义标记。
+ * 仍然拒绝「句子中间的引用」（`他说【留存备忘】这词`）和正文太短的空壳。
+ */
+const MEMO_MARKER_ALIASES = ['【留存備忘】', '【备忘】', '【备忘录】', '[留存备忘]', '[备忘]', '留存备忘'];
+
+export function findMemo(inventory, marker, opts = {}) {
   const items = Array.isArray(inventory?.items) ? inventory.items : [];
   const events = Array.isArray(inventory?.events) ? inventory.events : [];
   if (items.length === 0) return null;
 
   const head = typeof marker === 'string' && marker.trim() ? marker.trim() : MEMO_MARKER_DEFAULT;
-  const close = head.replace(/^【/, '【/');
+  const minChars = Number.isFinite(opts.minChars) && opts.minChars >= 0 ? opts.minChars : MEMO_MIN_CHARS;
+  const aliases = [head, ...MEMO_MARKER_ALIASES].filter((value, index, list) => list.indexOf(value) === index);
+
   for (let i = items.length - 1; i >= 0; i -= 1) {
-    // 0.2.16：只认「她自己说的一段话」——assistant 消息、且标记在行首。
-    // 2026-12-19 真机踩到：她读了一次 runtime.log，工具结果里出现 memoMarker 字面量，
-    // 旧逻辑把它当成备忘录，stopAt 停在那条工具结果前面——真备忘（第 112 轮）反而被裁走了。
+    // 0.2.16：只认「她自己说的一段话」——assistant 消息，工具结果/日志里的字面量一律不算。
     if (items[i].role !== 'assistant') continue;
     const text = messageText(eventMessage(events[i]));
     if (!text) continue;
-    const at = markerAtLineStart(text, head);
-    if (at < 0) continue;
-    let body = text.slice(at + head.length);
-    const closeAt = body.indexOf(close);
-    if (closeAt >= 0) body = body.slice(0, closeAt);
-    body = body.trim();
-    if (body.length === 0) continue;
+    const found = findMemoMatch(text, aliases, minChars);
+    if (!found) continue;
     return {
       index: items[i].index,
       position: i,
       turn: items[i].turn,
       role: items[i].role,
-      head,
-      text: body,
-      chars: body.length,
+      head: found.head,
+      loose: found.head !== head,
+      text: found.text,
+      chars: found.text.length,
     };
   }
   return null;
 }
 
-/** 标记必须在行首（前面只允许空白）——`他说【留存备忘】这词` 不算。返回最后一个合法位置或 -1。 */
-function markerAtLineStart(text, head) {
-  let found = -1;
-  let at = text.indexOf(head);
-  while (at >= 0) {
-    const ok = at === 0 || /\n[ \t]*$/.test(text.slice(Math.max(0, at - 40), at));
-    if (ok) found = at;
-    at = text.indexOf(head, at + head.length);
+const escapeRe = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * 在一段文字里找最后一个「像备忘标题」的位置，并取出正文。
+ * 标记前允许：行首空白、`-`/`*`/`>`/`#`、`1.`/`1、`、`**`。
+ * 正文取到收尾标记（`【/…】` 或 `[/…]`）或消息末尾。
+ */
+function findMemoMatch(text, aliases, minChars) {
+  const alternation = aliases.map(escapeRe).join('|');
+  const re = new RegExp(
+    `(?:^|\\n)[ \\t\\u3000]*(?:[-*>#]+[ \\t]*)?(?:\\d+[.、)][ \\t]*)?(?:\\*\\*|__)?[ \\t\\u3000]*(${alternation})(?:\\*\\*|__)?[ \\t]*[:：]?`,
+    'g',
+  );
+  let best = null;
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    const bodyStart = match.index + match[0].length;
+    let body = text.slice(bodyStart);
+    const closeAt = body.search(/【\s*\/|\[\s*\//);
+    if (closeAt >= 0) body = body.slice(0, closeAt);
+    // 粗体/下划线包裹时，收尾的那对符号别混进正文。
+    body = body.replace(/(\*\*|__)\s*$/, '').trim();
+    if (body.length < minChars) continue;
+    best = { head: match[1], text: body };
   }
-  return found;
+  return best;
 }
 
 /**
@@ -2843,7 +2873,20 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   // 她自己写的备忘录（0.2.9）：先只裁到它前面，让它原样留在窗口里；
   // 那样裁不够量时（它太靠前），才允许裁过它——但那段原文会整段搬进替身消息，
   // 窗口里看到的仍是她自己写的字，不是模型转述。
-  const memo = settings.memoGuard ? findMemo(inventory, settings.memoMarker) : null;
+  const memo = settings.memoGuard
+    ? findMemo(inventory, settings.memoMarker, { minChars: settings.memoMinChars })
+    : null;
+  if (settings.memoGuard) {
+    // 认没认出她那份、认的是哪种写法，直接落轨迹：以后调宽窄不用猜。
+    trace({
+      ev: memo ? 'memo-found' : 'memo-missing',
+      turn: memo?.turn ?? null,
+      pos: memo?.position ?? null,
+      chars: memo?.chars ?? null,
+      head: memo?.head ?? null,
+      loose: memo?.loose ?? null,
+    });
+  }
   const memoPos = memo && memo.position > settings.keepHead + 1 ? memo.position : null;
   let memoCarry = null;
   let planRaw;

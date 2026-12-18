@@ -161,3 +161,39 @@ test('findMemo：工具结果里的标记字面量不算备忘，行中间的也
   };
   assert.equal(findMemo(inventory, '【留存备忘】'), null, '这两种都不是她自己写的备忘');
 });
+
+test('findMemo：粗体、列表、引用、方括号这些写法都要认出来', () => {
+  const ev = (text) => ({
+    type: 'assistant/message',
+    data: { message: { role: 'assistant', content: [{ type: 'text', text }] } },
+  });
+  const body = '他今天说我像在躲，我确实躲了一下；不过我不打算改。';
+  const forms = [
+    `**【留存备忘】**\n${body}\n**【/留存备忘】**`,
+    `1. 【留存备忘】\n${body}`,
+    `> 【留存备忘】\n${body}`,
+    `[留存备忘]\n${body}\n[/留存备忘]`,
+    `【留存备忘】：${body}`,
+  ];
+  for (const text of forms) {
+    const inventory = { items: [{ index: 1, turn: 1, role: 'assistant' }], events: [ev(text)] };
+    const memo = findMemo(inventory, '【留存备忘】');
+    assert.ok(memo, `这种写法应当认出来：${text.slice(0, 16)}`);
+    assert.match(memo.text, /他今天说我像在躲/);
+  }
+});
+
+test('findMemo：句子中间的引用、正文太短的空壳都不算', () => {
+  const ev = (text) => ({
+    type: 'assistant/message',
+    data: { message: { role: 'assistant', content: [{ type: 'text', text }] } },
+  });
+  const cases = [
+    '他说【留存备忘】这个词挺绕的，先别管它。',
+    '【留存备忘】见上。',
+  ];
+  for (const text of cases) {
+    const inventory = { items: [{ index: 1, turn: 1, role: 'assistant' }], events: [ev(text)] };
+    assert.equal(findMemo(inventory, '【留存备忘】'), null, `不该认：${text}`);
+  }
+});
