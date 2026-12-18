@@ -2849,6 +2849,18 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   let planRaw;
   if (memoPos !== null && wantEst !== null) {
     const narrow = planOnce(memoPos);
+    // 0.2.17：把两条规划的实际释放量写进轨迹，排「怎么只裁了 43%」时不用再解会话日志。
+    const wide = narrow === null || narrow.released < Math.max(wantEst - 1, 1) ? planOnce(null) : null;
+    trace({
+      ev: 'auto-trim-plan',
+      memoPos,
+      memoTurn: memo?.turn ?? null,
+      wantEst: Math.round(wantEst),
+      narrowIdx: narrow?.endIdx ?? null,
+      narrowReleased: Math.round(narrow?.released ?? 0),
+      wideIdx: wide?.endIdx ?? null,
+      wideReleased: Math.round(wide?.released ?? 0),
+    });
     const enough = narrow !== null && narrow.released >= Math.max(wantEst * 0.5, 1);
     if (enough) {
       planRaw = narrow;
