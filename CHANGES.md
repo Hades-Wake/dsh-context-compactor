@@ -1,3 +1,21 @@
+# 0.2.13 控制器改成懒取，不写进 inject
+
+基线是 0.2.12。0.2.12 把 `sessionController` 加进了 `inject`——那是**硬依赖**：
+服务一旦不在（宿主换版本、profile 少了插件），apply 就一直等，整个插件不加载，
+`context_inspect` 这些工具也一起消失，比没有提醒严重得多。
+
+- `inject` 退回 `['tools', 'tokenMeter', 'sessions']`。
+- 新增 `resolveSessionController(ctx)`：每轮【懒取】——先 `ctx.get('sessionController')`
+  （Cordis 的可选取服务写法，bili-whale 取 connection 也这么写），
+  再退回 `ctx.sessionController` 属性访问，都取不到就返回 null，提醒退回 append。
+- 为什么不能「复制一份」：controller 是宿主进程里的活对象（`create` / `prompt`
+  绑着宿主的会话表与审批上下文），拷代码拷不出状态；能复制的只有 bili-whale 那层
+  排队/人设前缀的壳，而我们要的只是它的 `prompt` 调用方式。
+- `apply-controller` 那条轨迹继续记，取不到时 `canPrompt: false`，一眼可见。
+- **77 条测试仍全过**。
+
+---
+
 # 0.2.12 提醒改成「真的推一条进去」：她当场就开工，不用等下一轮
 
 基线是 0.2.11。0.2.11 修好了重入，但提醒是 append 进 surface 的，

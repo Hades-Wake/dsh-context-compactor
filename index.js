@@ -22,7 +22,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir } from 'node:fs/promises';
 
 export const name = 'context-compactor';
-export const inject = ['tools', 'tokenMeter', 'sessions', 'sessionController'];
+export const inject = ['tools', 'tokenMeter', 'sessions'];
 
 const SOURCE_KIND = 'plugin:dsh-context-compactor';
 const SHADOW_VERSION = 1;
@@ -2934,6 +2934,33 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
 // 插件入口
 // ---------------------------------------------------------------------------
 
+/**
+ * 取会话控制器（有就当成「真的推一条用户消息」投递提醒）。
+ *
+ * 0.2.13：不再写进 inject——inject 是硬依赖，服务不在就整个插件不加载、工具全没；
+ * 这里改成每轮懒取：优先 `ctx.get('sessionController')`（Cordis 的可选取服务写法，
+ * bili-whale 也用它取 connection），取不到再退回属性访问，都没有就返回 null，
+ * 提醒自动退回 append。复制一份代码没有意义：controller 是宿主进程里的活对象
+ * （create/prompt 绑着宿主的会话表），拷不出状态，只能引用。
+ */
+function resolveSessionController(ctx) {
+  try {
+    if (typeof ctx?.get === 'function') {
+      const viaGet = ctx.get('sessionController');
+      if (viaGet && typeof viaGet.prompt === 'function') return viaGet;
+    }
+  } catch {
+    // 没有这个服务就走下面。
+  }
+  try {
+    const direct = ctx?.sessionController;
+    if (direct && typeof direct.prompt === 'function') return direct;
+  } catch {
+    // 代理对未 inject 的键会抛，忽略。
+  }
+  return null;
+}
+
 export function apply(ctx, config = {}) {
   const root = shadowRoot(config);
   const retention = retentionSettings(config);
@@ -2996,14 +3023,8 @@ export function apply(ctx, config = {}) {
   });
 
   // 会话控制器：提醒优先走 prompt（当成一条真的用户消息，她自己开一轮来做），
-  // 取不到就退回 append。inject 里声明了 sessionController，正常都在。
-  let sessionController = null;
-  try {
-    sessionController = ctx.sessionController ?? null;
-  } catch {
-    sessionController = null;
-  }
-  trace({ ev: 'apply-controller', canPrompt: typeof sessionController?.prompt === 'function' });
+  // 取不到就退回 append。懒取，不写进 inject——服务不在时插件照样加载、工具照样在。
+  trace({ ev: 'apply-controller', canPrompt: typeof resolveSessionController(ctx)?.prompt === 'function' });
 
   // 1) 运行时关掉官方自动压缩：配置树解析后把 compaction-basic 的 config.auto 改成 false。
   //    幂等：同一棵树（WeakSet）或已经是 auto:false 的行不再改、不再记回执。
@@ -3085,7 +3106,7 @@ export function apply(ctx, config = {}) {
       // （2026-12-19 实测，0.2.6 起一直没发出去就是这个原因）。
       setImmediate(() => {
         try {
-          maybeRemind(ctx, session, autoTrim, autoReminders, { controller: sessionController });
+          maybeRemind(ctx, session, autoTrim, autoReminders, { controller: resolveSessionController(ctx) });
         } catch (error) {
           ctx.logger?.warn?.(`[context-compactor] 阈值提醒失败：${error?.message ?? error}`);
           trace({ ev: 'remind-throw', error: String(error?.stack ?? error?.message ?? error) });
