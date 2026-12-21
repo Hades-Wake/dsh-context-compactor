@@ -67,10 +67,24 @@ const AUTO_COOLDOWN_MS = 5 * 60 * 1000;
  * 的判定都写一行 JSONL；单测不经过 apply，tracePath 为 null，不产生任何文件。
  */
 let tracePath = null;
+
+/** 0.2.21：轨迹同时写本地时间。`at` 一直是 UTC（带 Z），看日志时总要把小时数加回 8，
+ * 2026-12-21 就因为按 UTC 读成「下午 14:30 折叠」怀疑过一遍。 */
+function localStamp(now) {
+  const pad = (value) => String(value).padStart(2, '0');
+  const offsetMin = -now.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const abs = Math.abs(offsetMin);
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} `
+    + `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())} `
+    + `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+}
+
 function trace(record) {
   if (tracePath === null) return;
   try {
-    fs.appendFileSync(tracePath, `${JSON.stringify({ at: new Date().toISOString(), ...record })}\n`);
+    const now = new Date();
+    fs.appendFileSync(tracePath, `${JSON.stringify({ at: now.toISOString(), local: localStamp(now), ...record })}\n`);
   } catch {
     // 轨迹写不进去不影响主流程。
   }
@@ -2444,6 +2458,9 @@ export function autoTrimSettings(config) {
     foldMaxPerTurn: Number.isInteger(Number(config?.foldMaxPerTurn)) && Number(config?.foldMaxPerTurn) > 0
       ? Math.min(Number(config?.foldMaxPerTurn), 100)
       : FOLD_MAX_PER_TURN_DEFAULT,
+    foldBatchMin: Number.isInteger(Number(config?.foldBatchMin)) && Number(config?.foldBatchMin) >= 0
+      ? Math.min(Number(config?.foldBatchMin), 100)
+      : FOLD_BATCH_MIN_DEFAULT,
   };
 }
 
@@ -2885,6 +2902,13 @@ const REMINDER_FOLD_STUB = '[系统提醒已折叠｜原文在会话日志里]';
 const FOLD_KEEP_RECENT_DEFAULT = 8;
 const FOLD_MAX_PER_TURN_DEFAULT = 24;
 const FOLD_MIN_RATIO_DEFAULT = 0.25;
+/**
+ * 0.2.21：攒够再折。折一条就改了提示词前缀，从那条往后全部要重新预填——
+ * 2026-12-21 的实测账（step1 的 inputTokens）：147 轮 11.5 万、148 轮 3.9 万、
+ * 149 轮 1.9 万、150 轮 1.5 万，全是折叠改前缀的钱。攒到 8 条一折，
+ * 同样的活从「每轮付一次」变成「每八轮付一次」。
+ */
+const FOLD_BATCH_MIN_DEFAULT = 8;
 
 /** 整条消息是否只有系统提醒：以它开头，剥掉全部 reminder 块后不剩内容。 */
 function isPureSystemReminder(text) {
@@ -2920,6 +2944,15 @@ export async function foldSystemReminders(ctx, session, settings = {}) {
     targets.push({ seq: nodes[i], chars: text.length });
   }
   if (targets.length === 0) return { folded: 0, skipped: 'none' };
+
+  // 0.2.21：攒够 batchMin 才动手。不足就先留着——它们下一轮还在，攒满一起折，
+  // 省掉的正是「每轮改一次前缀」的那笔首填钱。
+  const batchMin = Number.isInteger(settings.foldBatchMin) && settings.foldBatchMin >= 0
+    ? settings.foldBatchMin
+    : FOLD_BATCH_MIN_DEFAULT;
+  if (targets.length < batchMin) {
+    return { folded: 0, skipped: 'batch', pending: targets.length, need: batchMin };
+  }
 
   let folded = 0;
   let chars = 0;
@@ -2957,6 +2990,7 @@ export async function foldSystemReminders(ctx, session, settings = {}) {
       folded,
       chars,
       kept: keepRecent,
+      batchMin,
       ratio: pressure === null ? null : Number(pressure.ratio.toFixed(4)),
     });
   }
@@ -3280,6 +3314,7 @@ export function apply(ctx, config = {}) {
     // 0.2.20 起：折叠设置也写进 apply，重启后一眼确认跑的是这版。
     foldReminders: autoTrim.foldReminders,
     foldKeepRecent: autoTrim.foldKeepRecent,
+    foldBatchMin: autoTrim.foldBatchMin,
     takeover,
     hasOn: typeof ctx.on === 'function',
   });

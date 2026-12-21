@@ -95,7 +95,7 @@ test('折叠旧提醒：只折纯提醒，最近的留着，真人消息不动',
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const session = buildSession(10); // 31 条 → 3100/10000 = 31%
 
-  const settings = autoTrimSettings({ foldKeepRecent: 8 });
+  const settings = autoTrimSettings({ foldKeepRecent: 8, foldBatchMin: 0 });
   const result = await foldSystemReminders(ctx, session, settings);
   assert.ok(result.folded > 0, `应该折掉几条，实际 ${result.folded}`);
 
@@ -122,7 +122,7 @@ test('低于阈值不折；关掉开关就一条不动', async (t) => {
   const low = makeCtx({ tokensPerNode: 10, contextWindow: 100000, config: {} });
   t.after(() => fs.rmSync(low.root, { recursive: true, force: true }));
   const session = buildSession(3);
-  const skipped = await foldSystemReminders(low.ctx, session, autoTrimSettings({}));
+  const skipped = await foldSystemReminders(low.ctx, session, autoTrimSettings({ foldBatchMin: 0 }));
   assert.equal(skipped.folded, 0);
   assert.equal(skipped.skipped, 'below');
 
@@ -134,6 +134,27 @@ test('低于阈值不折；关掉开关就一条不动', async (t) => {
   assert.equal(disabled.skipped, 'off');
 });
 
+test('攒够 foldBatchMin 才折：5 条不动，8 条一起折', async (t) => {
+  const { ctx, root } = makeCtx({ tokensPerNode: 100, contextWindow: 6000, config: {} });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // 7 组：1 + 7×3 = 22 条，扣掉最近 8 条，候选 5 条提醒（位置 1/4/7/10/13）
+  const few = buildSession(7);
+  const first = await foldSystemReminders(ctx, few, autoTrimSettings({}));
+  assert.equal(first.folded, 0, '不足 8 条先不折');
+  assert.equal(first.skipped, 'batch');
+  assert.equal(first.pending, 5);
+  assert.ok(
+    few.surface.nodes.map((seq) => textOf(few.eventAt(seq))).some((text) => text.trimStart().startsWith('<system-reminder>')),
+    '没折就都还在',
+  );
+
+  // 10 组 = 1 + 30 条，扣掉最近 8 条正好 8 条候选
+  const enough = buildSession(10);
+  const second = await foldSystemReminders(ctx, enough, autoTrimSettings({}));
+  assert.equal(second.folded, 8, `攒满应当一次折 8 条，实际 ${second.folded}`);
+});
+
 test('带真人内容的混合消息不算纯提醒', async (t) => {
   const { ctx, root } = makeCtx({ tokensPerNode: 100, contextWindow: 10000, config: {} });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -143,7 +164,8 @@ test('带真人内容的混合消息不算纯提醒', async (t) => {
   const event = session.eventAt(seq);
   event.data.content = [{ type: 'text', text: `${REMINDER_TEXT}\n\n这行是真人写的，别折。` }];
 
-  await foldSystemReminders(ctx, session, autoTrimSettings({}));
+  await foldSystemReminders(ctx, session, autoTrimSettings({ foldBatchMin: 0 }));
   const mixed = textOf(session.eventAt(seq));
   assert.ok(mixed.includes('别折'), '带真人内容的消息必须原样留着');
 });
+
