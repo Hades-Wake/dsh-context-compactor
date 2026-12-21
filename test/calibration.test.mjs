@@ -128,21 +128,44 @@ test('口径换算：压力是估算量的两倍时，按目标停，不会一�
   assert.equal(session.surface.nodes.length, 5, '尾巴要留着，不能裁到只剩替身');
 });
 
-test('语言锚：languageHint 写进替身消息，供新窗口第一段中文做锚', async (t) => {
+test('语言锚：languageAnch 落在替身消息最后一行，languageHint 留在开头', async (t) => {
+  const hint = '裁完先把这三份重读一遍：HANDOFF、说话、AGENTS。';
+  const anchor = '思考和回答一律用中文。';
   const { ctx, root } = makeHarness({
     tokensPerNode: 100,
     contextWindow: 1000,
-    config: { autoTrimSummary: false, languageHint: '继续用中文思考和回复；语气按 D:\\肥鱼\\说话.md。' },
+    config: { autoTrimSummary: false, languageHint: hint, languageAnchor: anchor },
   });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const session = buildSession(4); // 9 条 × 100 = 900 / 1000 = 90%
 
-  const result = await maybeAutoTrim(ctx, root, session, autoTrimSettings({ autoTrimSummary: false, languageHint: '继续用中文思考和回复；语气按 D:\\肥鱼\\说话.md。' }), new Map());
+  const result = await maybeAutoTrim(
+    ctx,
+    root,
+    session,
+    autoTrimSettings({ autoTrimSummary: false, languageHint: hint, languageAnchor: anchor }),
+    new Map(),
+  );
   assert.ok(result);
   const text = session.events
     .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
     .at(-1).data.content[0].text;
-  assert.match(text, /继续用中文思考和回复/);
+  const lines = text.split('\n').filter((line) => line.trim().length > 0);
+  assert.equal(lines.at(-1), anchor, '语言锚必须是最后一行');
+  assert.notEqual(lines.at(-2), anchor, '只出现一次');
+  assert.ok(text.indexOf(hint) < text.indexOf(anchor), '动作指令在开头，语言锚在结尾');
+});
+
+test('摘要提示词要求只输出中文正文，不要思考过程', async (t) => {
+  const prompts = [];
+  const { ctx, root } = makeHarness({ tokensPerNode: 100, contextWindow: 1000, config: {}, prompts });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const session = buildSession(4);
+  await maybeAutoTrim(ctx, root, session, autoTrimSettings({}), new Map());
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /只输出摘要正文/);
+  assert.match(prompts[0], /用中文写/);
+  assert.match(prompts[0], /不要输出思考过程/);
 });
 
 test('摘要输入带「裁完之后还在窗口里」的上下文，可关', async (t) => {

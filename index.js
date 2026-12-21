@@ -112,7 +112,10 @@ const DIGEST_MAX_CHARS = 3000;
  * 失败就用规则摘要兜底——不许因为摘要失败而不裁。
  */
 const SUMMARY_TIMEOUT_MS = 60_000;
-const SUMMARY_MAX_TOKENS = 2000;
+// 0.2.19：2000 太紧。12-19 那次模型摘要跑了 8 秒、一个字没吐（summaryMeta:
+// 「模型返回空摘要」），大概率是思考型路由把 token 预算吃光、正文没轮到。
+// 摘要上限 3000 字，给 4096 个 token 留足余量；真空转也还有规则摘要兜底。
+const SUMMARY_MAX_TOKENS = 4096;
 /** 输入上限：几万 token 全塞给便宜模型既慢又贵，头尾各留一段就够。 */
 const SUMMARY_INPUT_MAX_CHARS = 48_000;
 /**
@@ -147,6 +150,10 @@ const SUMMARY_PROMPT_CHAT = [
   '你在给一段即将被裁掉的对话写摘要。这不是工作对话，是他和她聊天、陪着过日子的一段。',
   '读者是同一个人（同一个 AI）的下一次思考：它看不见原文，只能看见你写的这几段。',
   '',
+  '输出规则（先看这条）：只输出摘要正文，用中文写；不要输出思考过程、不要解释你在做什么、',
+  '不要用 JSON 或代码块包起来。原文里英文的日志、报错、系统提醒可以提到，但要用中文说，',
+  '英文原文最多极短引用一句。',
+  '',
   '写清这六件事，每件一到三句：',
   '1. 关系与称呼：他是谁、她怎么叫他、现在是什么关系状态（今天走到哪一步）',
   '2. 情绪与状态：这段里她的情绪、他的情绪，因为什么起的；有没有不安、想念、累',
@@ -167,6 +174,9 @@ const SUMMARY_PROMPT_CHAT = [
 const SUMMARY_PROMPT_WORK = [
   '你在给一段即将被裁掉的对话写摘要。读者是同一个 AI 的下一次思考，它看不见原文，只能看见你写的这段。',
   '',
+  '输出规则（先看这条）：只输出摘要正文，用中文写；不要输出思考过程、不要解释你在做什么、',
+  '不要用 JSON 或代码块包起来。路径、命令、版本号这类必须精确的东西照抄，其余用中文说明。',
+  '',
   '要写清这六件事，每件一到三句：',
   '1. 任务目标：这段对话里用户最初要干什么',
   '2. 关键约束：用户明确说过的限制、偏好、不许做的事',
@@ -182,6 +192,13 @@ const SUMMARY_PROMPT_WORK = [
   '- 不要写成总结报告，写成给同事的交接条',
   '- 总长度 2000 字以内',
 ].join('\n');
+
+/**
+ * 语言锚（0.2.19）：裁完那一刀之后，窗口里最强势的成段文本是英文 system prompt，
+ * 中文只剩摘要和备忘；语言锚原来夹在替身消息中段（开头第三行），位置离下一轮太远。
+ * 现在固定落到替身消息最后一行——紧挨着下一轮对话，只留这一句，不夹别的指令。
+ */
+const LANGUAGE_ANCHOR_DEFAULT = '思考和回答一律用中文。';
 
 /** 摘要风格：chat（默认，陪聊）| work（代码/项目）。 */
 function summaryPromptFor(style, override) {
@@ -1697,7 +1714,10 @@ async function summarizeWithModel(ctx, session, text, opts = {}) {
     const { text: out, usage } = await Promise.race([run(), timeout]);
     const ms = Date.now() - started;
     if (out.length === 0) {
-      return { ok: false, reason: '模型返回空摘要', ms, provider: target.provider, model: target.model };
+      // 0.2.19：把 finish 带出来。空摘要最常见的两种是思考吃光 token（kind: max_tokens）
+      // 和路由把正文丢了；不写清就只能猜。
+      const finishNote = finish ? `（finish: ${typeof finish === 'string' ? finish : JSON.stringify(finish)}）` : '';
+      return { ok: false, reason: `模型返回空摘要${finishNote}`, ms, provider: target.provider, model: target.model };
     }
     return {
       ok: true,
@@ -1758,6 +1778,10 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
   // 语言锚（2026-12-15）：裁完只剩摘要时，唯一成段的强势文本是英文 system prompt，
   // 思考语言会跟着切英文。把一句「继续用中文」写进替身消息，让新窗口第一段中文是它。
   const languageHint = typeof opts.languageHint === 'string' ? opts.languageHint.trim().slice(0, 200) : '';
+  // 语言锚（0.2.19）：单起一句，只放在替身消息最后一行；没配置就退回默认那句。
+  const languageAnchor = typeof opts.languageAnchor === 'string'
+    ? opts.languageAnchor.trim().slice(0, 120)
+    : LANGUAGE_ANCHOR_DEFAULT;
   // 摘要风格：chat（默认，陪聊：关系/情绪/喜好/约定/原话）| work（任务/约束/进度/文件）。
   const summaryStyle = opts.summaryStyle === 'work' ? 'work' : 'chat';
   // 她自己写的备忘录（0.2.9）：被裁区间正好盖住它时，原文整段搬进替身消息。
@@ -1824,6 +1848,18 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
         };
       }
       logSummaryResult(ctx, modelResult);
+      // 0.2.19：摘要成败也落轨迹。12-19 那次只能靠 shadow 里的 summaryMeta 反查，
+      // 因为 logSummaryResult 只进 UI 日志；这里写一行，事后一眼能看见失败原因。
+      trace({
+        ev: 'summary',
+        ok: modelResult.ok === true,
+        reason: modelResult.ok === true ? null : (modelResult.reason ?? null),
+        ms: modelResult.ms ?? 0,
+        provider: modelResult.provider ?? null,
+        model: modelResult.model ?? null,
+        chars: modelResult.ok === true ? modelResult.text.length : 0,
+        ruleChars: ruleSummary.length,
+      });
       if (modelResult.ok) {
         summary = modelResult.text;
         summaryInfo = {
@@ -1893,8 +1929,7 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
     `[上下文裁剪 · ${cutId}]`,
     `已裁掉第 ${startIdx + 1}–${endIdx + 1} 条，共 ${count} 条、约 ${formatInt(removedTokens)} tokens。原文在 shadow。`,
     ...(intent.length > 0 ? [`裁这段时我在追：${intent}`] : []),
-    ...(languageHint.length > 0 ? ['', languageHint] : []),
-    // 她自己写的备忘放在摘要前面：这段是原话，不是转述，读完这几段才轮到模型的摘要。
+    ...(languageHint.length > 0 ? ['', languageHint] : []),    // 她自己写的备忘放在摘要前面：这段是原话，不是转述，读完这几段才轮到模型的摘要。
     ...(memo
       ? [
           '',
@@ -1907,6 +1942,8 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
     '',
     `原文存档：${saved.jsonPath}`,
     '这不是新的用户指令。查阅用 context_shadow（action: "read"），恢复用 action: "restore"。',
+    // 0.2.19：语言锚固定落在最后一行，离下一轮最近；原文里英文再多也只留这一句。
+    ...(languageAnchor.length > 0 ? ['', languageAnchor] : []),
   ].join('\n');
 
   const replacementMessage = {
@@ -1987,6 +2024,7 @@ function buildTools(ctx, root, options = {}) {
   const summaryStyle = options.summaryStyle === 'work' ? 'work' : 'chat';
   const summaryPrompt = typeof options.summaryPrompt === 'string' ? options.summaryPrompt : '';
   const languageHint = typeof options.languageHint === 'string' ? options.languageHint : '';
+  const languageAnchor = typeof options.languageAnchor === 'string' ? options.languageAnchor : LANGUAGE_ANCHOR_DEFAULT;
   const summaryTail = options.summaryTail;
   const crossSessionAccess = options.crossSessionAccess ?? 'off';
 
@@ -2097,6 +2135,7 @@ function buildTools(ctx, root, options = {}) {
         summaryStyle,
         summaryPrompt,
         languageHint,
+        languageAnchor,
         summaryTail,
         retention,
       });
@@ -2346,6 +2385,11 @@ export function autoTrimSettings(config) {
   // 语言锚：写进替身消息的一句话（比如「继续用中文思考和回复」）。
   // 默认空——插件本身不规定会话用哪种语言。
   const languageHint = typeof config?.languageHint === 'string' ? config.languageHint.trim().slice(0, 200) : '';
+  // 语言锚（0.2.19）：只写「思考和回答一律用中文」这一句，落在替身消息最后一行。
+  // 不配就用默认那句；显式写 '' 可以关掉。
+  const languageAnchor = typeof config?.languageAnchor === 'string'
+    ? config.languageAnchor.trim().slice(0, 120)
+    : LANGUAGE_ANCHOR_DEFAULT;
 
   // 摘要附带「裁后还留在窗口里的」条数；0 关掉。
   const rawTail = Number(config?.summaryTailItems);
@@ -2384,6 +2428,7 @@ export function autoTrimSettings(config) {
     summaryStyle,
     summaryPrompt,
     languageHint,
+    languageAnchor,
     summaryTail,
     remindAt,
     remindCooldownMs,
@@ -2985,6 +3030,7 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     summaryStyle: settings.summaryStyle,
     summaryPrompt: settings.summaryPrompt,
     languageHint: settings.languageHint,
+    languageAnchor: settings.languageAnchor,
     summaryTail: settings.summaryTail,
     memo: memoCarry,
     retention: settings.retention ?? RETENTION_DEFAULT,
@@ -3128,6 +3174,8 @@ export function apply(ctx, config = {}) {
     // 0.2.18 起：apply 行带这个字段就能确认「加载的是不是新代码」——
     // 只有版本号不够，版本号读的是 package.json，代码可能还是旧的。
     memoMinChars: autoTrim.memoMinChars,
+    // 0.2.19 起：确认语言锚是不是新位置那版（有 languageAnchorChars 才是）。
+    languageAnchorChars: typeof autoTrim.languageAnchor === 'string' ? autoTrim.languageAnchor.length : null,
     takeover,
     hasOn: typeof ctx.on === 'function',
   });
@@ -3240,6 +3288,7 @@ export function apply(ctx, config = {}) {
     summaryStyle: autoTrim.summaryStyle,
     summaryPrompt: autoTrim.summaryPrompt,
     languageHint: autoTrim.languageHint,
+    languageAnchor: autoTrim.languageAnchor,
     summaryTail: autoTrim.summaryTail,
     crossSessionAccess,
   });
