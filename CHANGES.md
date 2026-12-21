@@ -1,3 +1,26 @@
+# 0.2.20 折叠宿主的英文系统提醒
+
+基线是 0.2.19。
+
+这个会话里 `<system-reminder>` 攒了 **116 条、176,837 个拉丁字母**（占窗口约 17%），
+是英文体量最大的单一来源。它们在 surface 里是普通的 `user/message`，一直没人动。
+
+这一版每个 `turn/end` 扫一遍 surface：
+
+- 只认「整条消息只有 `system-reminder` 块、剥完不剩内容」的条目（≥160 字符）；
+- 就地替换成一句存根 `[系统提醒已折叠｜原文在会话日志里]`，不动顺序、不动角色；
+- 最近 `foldKeepRecent`（默认 8）条原样保留——当轮的记忆提醒还有用；
+- 每轮最多折 `foldMaxPerTurn`（默认 24）条，分批清完，不做一次性大改；
+- 压力低于 `foldMinRatio`（默认 0.25）不折，新会话不折腾；
+- 带真人文字的混排消息一律不算（单测钉住）。
+
+配置：`foldReminders`（默认 true）、`foldKeepRecent`、`foldMaxPerTurn`。
+轨迹：`fold-reminder`（folded / chars / kept / ratio）、`fold-reminder-error`。
+`apply` 行新增 `foldReminders` / `foldKeepRecent`，用来确认加载的是这版代码。
+
+注意：折叠后窗口里会多出若干条一句长的存根消息，条数不变、字符数大降；
+它不影响备忘识别（只认 assistant），也不影响工具调用配平（user 不参与配平）。
+
 # 0.2.19 语言锚挪到最后一行，摘要不再吐英文
 
 基线是 0.2.18。

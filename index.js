@@ -2436,6 +2436,14 @@ export function autoTrimSettings(config) {
     // 0.2.12：提醒优先用 sessionController.prompt 投递（当成一条真的用户消息，她自己开一轮来做）。
     // 写 false 就退回 append——只在调试/不想被插件起轮时用。
     remindAsPrompt: config?.remindAsPrompt !== false,
+    // 0.2.20：折叠宿主的英文 <system-reminder> 旧条目（纯提醒才动）。
+    foldReminders: config?.foldReminders !== false,
+    foldKeepRecent: Number.isInteger(Number(config?.foldKeepRecent)) && Number(config?.foldKeepRecent) >= 0
+      ? Number(config?.foldKeepRecent)
+      : FOLD_KEEP_RECENT_DEFAULT,
+    foldMaxPerTurn: Number.isInteger(Number(config?.foldMaxPerTurn)) && Number(config?.foldMaxPerTurn) > 0
+      ? Math.min(Number(config?.foldMaxPerTurn), 100)
+      : FOLD_MAX_PER_TURN_DEFAULT,
   };
 }
 
@@ -2862,6 +2870,99 @@ export function maybeRemind(ctx, session, settings, reminders, options = {}) {
   return { ratio: pressure.ratio, percent, via: viaPrompt ? 'prompt' : 'append' };
 }
 
+/**
+ * 折叠宿主的系统提醒（0.2.20）。
+ *
+ * DSH 每轮往会话里塞一条 `<system-reminder>` 用户消息（工作区说明、记忆提醒、
+ * 当前日期之类），模板是英文。12-21 实测这个会话里攒了 116 条、176,837 个拉丁
+ * 字母，占窗口约 17%，是英文体量最大的单一来源，也是「中文锚压不住英文」的一半原因。
+ *
+ * 做法：把「整条消息只有系统提醒、没有别的内容」的旧条目就地替换成一句存根。
+ * 只动纯提醒，真人发的话一个字不碰；最近的 keepRecent 条原样留着（当轮的记忆
+ * 提醒还有用）；每轮最多折 maxPerTurn 条，避免一次改太多。
+ */
+const REMINDER_FOLD_STUB = '[系统提醒已折叠｜原文在会话日志里]';
+const FOLD_KEEP_RECENT_DEFAULT = 8;
+const FOLD_MAX_PER_TURN_DEFAULT = 24;
+const FOLD_MIN_RATIO_DEFAULT = 0.25;
+
+/** 整条消息是否只有系统提醒：以它开头，剥掉全部 reminder 块后不剩内容。 */
+function isPureSystemReminder(text) {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith('<system-reminder>')) return false;
+  const rest = trimmed.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+  // 至少 160 字符：太短的提醒不值一次 replace 事件，留着也不占地。
+  return rest.length === 0 && trimmed.length >= 160;
+}
+
+export async function foldSystemReminders(ctx, session, settings = {}) {
+  if (settings.foldReminders === false) return { folded: 0, skipped: 'off' };
+  const nodes = Array.isArray(session?.surface?.nodes) ? session.surface.nodes : [];
+  if (nodes.length === 0) return { folded: 0, skipped: 'empty' };
+  const keepRecent = Number.isInteger(settings.foldKeepRecent) ? settings.foldKeepRecent : FOLD_KEEP_RECENT_DEFAULT;
+  const maxPerTurn = Number.isInteger(settings.foldMaxPerTurn) ? settings.foldMaxPerTurn : FOLD_MAX_PER_TURN_DEFAULT;
+  const minRatio = Number.isFinite(settings.foldMinRatio) ? settings.foldMinRatio : FOLD_MIN_RATIO_DEFAULT;
+
+  const pressure = sessionPressure(ctx, session);
+  if (pressure !== null && pressure.ratio < minRatio) {
+    return { folded: 0, skipped: 'below', ratio: Number(pressure.ratio.toFixed(4)) };
+  }
+
+  const limit = Math.max(0, nodes.length - keepRecent);
+  const targets = [];
+  for (let i = 0; i < limit && targets.length < maxPerTurn; i += 1) {
+    const event = session.eventAt(nodes[i]);
+    const message = eventMessage(event);
+    if (!message || message.role !== 'user') continue;
+    const text = messageText(message);
+    if (!isPureSystemReminder(text)) continue;
+    targets.push({ seq: nodes[i], chars: text.length });
+  }
+  if (targets.length === 0) return { folded: 0, skipped: 'none' };
+
+  let folded = 0;
+  let chars = 0;
+  for (const target of targets) {
+    try {
+      session.append(
+        'user/message',
+        {
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'text', text: REMINDER_FOLD_STUB }],
+          source: { kind: SOURCE_KIND, foldedReminder: true },
+        },
+        {
+          surfaceOp: { op: 'replace', startSeq: target.seq, endSeq: target.seq },
+          sourceEventSeqs: [target.seq],
+        },
+      );
+      folded += 1;
+      chars += target.chars;
+    } catch (error) {
+      trace({ ev: 'fold-reminder-error', seq: target.seq, error: String(error?.message ?? error) });
+      break;
+    }
+  }
+
+  if (folded > 0) {
+    try {
+      await ctx.sessions?.flush?.(session);
+    } catch {
+      // flush 失败不影响已经替换掉的条目。
+    }
+    trace({
+      ev: 'fold-reminder',
+      folded,
+      chars,
+      kept: keepRecent,
+      ratio: pressure === null ? null : Number(pressure.ratio.toFixed(4)),
+    });
+  }
+  return { folded, chars };
+}
+
 export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   const pressure = sessionPressure(ctx, session);
   if (pressure === null) {
@@ -3176,6 +3277,9 @@ export function apply(ctx, config = {}) {
     memoMinChars: autoTrim.memoMinChars,
     // 0.2.19 起：确认语言锚是不是新位置那版（有 languageAnchorChars 才是）。
     languageAnchorChars: typeof autoTrim.languageAnchor === 'string' ? autoTrim.languageAnchor.length : null,
+    // 0.2.20 起：折叠设置也写进 apply，重启后一眼确认跑的是这版。
+    foldReminders: autoTrim.foldReminders,
+    foldKeepRecent: autoTrim.foldKeepRecent,
     takeover,
     hasOn: typeof ctx.on === 'function',
   });
@@ -3265,15 +3369,23 @@ export function apply(ctx, config = {}) {
       // 「session append cannot reenter while another append is being published」挡掉
       // （2026-12-19 实测，0.2.6 起一直没发出去就是这个原因）。
       setImmediate(() => {
-        try {
-          maybeRemind(ctx, session, autoTrim, autoReminders, { controller: resolveSessionController(ctx) });
-        } catch (error) {
-          ctx.logger?.warn?.(`[context-compactor] 阈值提醒失败：${error?.message ?? error}`);
-          trace({ ev: 'remind-throw', error: String(error?.stack ?? error?.message ?? error) });
-        }
-        maybeAutoTrim(ctx, root, session, autoTrim, autoCooldowns).catch((error) => {
-          ctx.logger?.warn?.(`[context-compactor] auto trim failed: ${error?.message ?? error}`);
-        });
+        // 0.2.20：先把旧的英文系统提醒折成一句存根（只动纯提醒），再判压力和提醒；
+        // 折完压力会降一点，可能整轮就不用裁了。
+        foldSystemReminders(ctx, session, autoTrim)
+          .catch((error) => {
+            trace({ ev: 'fold-reminder-error', error: String(error?.stack ?? error?.message ?? error) });
+          })
+          .finally(() => {
+            try {
+              maybeRemind(ctx, session, autoTrim, autoReminders, { controller: resolveSessionController(ctx) });
+            } catch (error) {
+              ctx.logger?.warn?.(`[context-compactor] 阈值提醒失败：${error?.message ?? error}`);
+              trace({ ev: 'remind-throw', error: String(error?.stack ?? error?.message ?? error) });
+            }
+            maybeAutoTrim(ctx, root, session, autoTrim, autoCooldowns).catch((error) => {
+              ctx.logger?.warn?.(`[context-compactor] auto trim failed: ${error?.message ?? error}`);
+            });
+          });
       });
     });
   }
