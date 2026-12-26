@@ -2789,15 +2789,36 @@ export function maybeRemind(ctx, session, settings, reminders, options = {}) {
     return null;
   }
 
-  const lastAt = reminders.get(session.id) ?? 0;
+  const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes : [];
+  const lastSeq = nodes[nodes.length - 1];
+
+  // 0.2.22：冷却表里除了时间，还记「上次提醒时窗口到哪一条」。
+  // 只看时间会一直催：压力卡在 62% 不降，半小时一条，看着像每轮都在提醒。
+  const entry = reminders.get(session.id) ?? null;
+  const lastAt = typeof entry === 'number' ? entry : (entry?.at ?? 0);
+  const lastRemindSeq = entry !== null && typeof entry === 'object' && Number.isFinite(entry?.seq) ? entry.seq : null;
   if (Date.now() - lastAt < settings.remindCooldownMs) {
     trace({ ev: 'remind-skip', why: 'cooldown' });
     return null;
   }
 
-  // 最后一条已经是提醒就不再叠（同一轮 turn/end 可能触发两次）。
-  const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes : [];
-  const lastSeq = nodes[nodes.length - 1];
+  // 0.2.22（C 方案）：她已经在提醒之后写过【留存备忘】，就不再催。
+  // 只挡「提醒之后又写的那一份」——第一次过线照常提醒，提醒本身要有用；
+  // 裁剪把那段搬走、或压力回落到线以下（reminders 那条被删）后，下一轮过线重新提醒。
+  if (settings.memoGuard !== false && lastRemindSeq !== null && Number.isFinite(lastSeq) && lastSeq > lastRemindSeq) {
+    try {
+      const inventory = buildInventory(session, ctx.tokenMeter);
+      const memo = findMemo(inventory, settings.memoMarker, { minChars: settings.memoMinChars });
+      const memoSeq = memo ? (inventory.items[memo.position]?.seq ?? null) : null;
+      if (memoSeq !== null && memoSeq > lastRemindSeq) {
+        trace({ ev: 'remind-skip', why: 'memo-done', memoSeq, lastRemindSeq, turn: memo.turn ?? null, chars: memo.chars });
+        return null;
+      }
+    } catch (error) {
+      // 认不出也算提醒过：别因为一次读窗口失败把提醒吞掉。
+      trace({ ev: 'remind-memo-error', error: String(error?.message ?? error) });
+    }
+  }
   const lastEvent = lastSeq === undefined ? null : session.eventAt(lastSeq);
   if (lastEvent?.data?.source?.kind === SOURCE_KIND && lastEvent?.data?.source?.reminder === true) return null;
 
@@ -2811,6 +2832,8 @@ export function maybeRemind(ctx, session, settings, reminders, options = {}) {
     body,
     '',
     '这不是新的用户指令，是插件按阈值自动提醒；做完照常往下走。',
+    // 0.2.22：提醒这条路径以前没有语言约束，12-26 实测她收到提醒后第一句是英文思考。
+    ...(settings.languageAnchor ? [settings.languageAnchor] : []),
   ].join('\n');
 
   const message = {
@@ -2850,7 +2873,7 @@ export function maybeRemind(ctx, session, settings, reminders, options = {}) {
         signal,
       );
       viaPrompt = true;
-      reminders.set(session.id, Date.now());
+      reminders.set(session.id, { at: Date.now(), seq: Number.isFinite(lastSeq) ? lastSeq : null });
       try {
         if (pending && typeof pending.catch === 'function') {
           pending.catch((error) => {
@@ -2881,7 +2904,7 @@ export function maybeRemind(ctx, session, settings, reminders, options = {}) {
       return null;
     }
   }
-  reminders.set(session.id, Date.now());
+  reminders.set(session.id, { at: Date.now(), seq: Number.isFinite(lastSeq) ? lastSeq : null });
   ctx.logger?.info?.(`[context-compactor] 已发阈值提醒（${viaPrompt ? 'prompt' : 'append'}）：pressure ${percent}%（提醒线 ${(remindAt * 100).toFixed(1)}%，触发线 ${thresholdPercent}%）`);
   trace({ ev: 'remind', via: viaPrompt ? 'prompt' : 'append', ratio: Number(pressure.ratio.toFixed(4)), percent });
   return { ratio: pressure.ratio, percent, via: viaPrompt ? 'prompt' : 'append' };

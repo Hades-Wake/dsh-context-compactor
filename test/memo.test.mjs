@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { apply, autoTrimSettings, findMemo, maybeAutoTrim } from '../index.js';
+import { apply, autoTrimSettings, findMemo, maybeAutoTrim, maybeRemind } from '../index.js';
 
 /**
  * 0.2.9：她自己写的备忘录要原样留在窗口里。
@@ -209,4 +209,44 @@ test('findMemo：正文里的路径/半截括号不能把备忘截断', () => {
   assert.ok(memo);
   assert.match(memo.text, /路径不是结尾标记/);
   assert.doesNotMatch(memo.text, /【\/留存备忘】/);
+});
+
+test('阈值提醒：提醒之后她写过备忘就不再催；备忘比提醒早则照常再提醒', (t) => {
+  // 0.2.22（C）：12-26 真机 22:30、23:21 连发两条，压力卡在 62% 不降，
+  // 而她已经按提醒写过备忘——提醒该停。
+  const { ctx, root } = makeHarness({
+    tokensPerNode: 100,
+    contextWindow: 2500,
+    pressureTokens: 1700,
+    config: { remindCooldownMs: 0, remindAsPrompt: false },
+  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const settings = autoTrimSettings({ remindCooldownMs: 0, remindAt: 0.62, remindAsPrompt: false });
+  const reminders = new Map();
+
+  const session = buildSessionWithMemo(0); // 备忘在前段，比任何提醒都早
+  assert.ok(maybeRemind(ctx, session, settings, reminders), '第一次过线应当提醒');
+
+  session.append('user/message', {
+    id: 'u-later', role: 'user', content: [{ type: 'text', text: '继续聊两句。' }], source: { kind: 'user' },
+  }, { surfaceOp: 'append' });
+  assert.ok(maybeRemind(ctx, session, settings, reminders), '旧的备忘不算做过，照常提醒');
+
+  session.append('assistant/message', {
+    message: {
+      id: 'a-later', role: 'assistant',
+      content: [{ type: 'text', text: '【留存备忘】\n这次是提醒之后新写的那段，只留判断和没做完的。\n【/留存备忘】' }],
+      source: { kind: 'model' },
+    },
+    turn: 1,
+    step: 0,
+    stream: [],
+  }, { surfaceOp: 'append' });
+  assert.equal(maybeRemind(ctx, session, settings, reminders), null, '提醒之后写过备忘，就不再催');
+
+  // 压力回落到线以下（裁剪过）→ 冷却记录被清掉，下次过线重新提醒
+  const low = makeHarness({ tokensPerNode: 100, contextWindow: 2500, pressureTokens: 1500, config: { remindCooldownMs: 0 } });
+  t.after(() => fs.rmSync(low.root, { recursive: true, force: true }));
+  assert.equal(maybeRemind(low.ctx, session, settings, reminders), null, '60% 还宽裕，不提醒');
+  assert.ok(maybeRemind(ctx, session, settings, reminders), '回落后再涨回来，重新提醒一次');
 });
