@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { apply, autoTrimSettings, findMemo, maybeAutoTrim, maybeRemind } from '../index.js';
+import { apply, autoTrimSettings, findMemo, maybeAutoTrim, maybeRemind, hydrateRemindState, flushRemindState } from '../index.js';
 
 /**
  * 0.2.9：她自己写的备忘录要原样留在窗口里。
@@ -249,4 +249,40 @@ test('阈值提醒：提醒之后她写过备忘就不再催；备忘比提醒�
   t.after(() => fs.rmSync(low.root, { recursive: true, force: true }));
   assert.equal(maybeRemind(low.ctx, session, settings, reminders), null, '60% 还宽裕，不提醒');
   assert.ok(maybeRemind(ctx, session, settings, reminders), '回落后再涨回来，重新提醒一次');
+});
+
+test('提醒状态落盘：重启后仍记得她写过备忘，不再多催一次', (t) => {
+  // 12-26 23:36 重启后立刻又提醒一次，把她 23:21 刚写的备忘反衬成旧账。
+  const { ctx, root } = makeHarness({
+    tokensPerNode: 100,
+    contextWindow: 2500,
+    pressureTokens: 1700,
+    config: { remindCooldownMs: 0, remindAsPrompt: false },
+  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const settings = autoTrimSettings({ remindCooldownMs: 0, remindAt: 0.62, remindAsPrompt: false });
+  const session = buildSessionWithMemo(0);
+  const stateFile = path.join(root, 'remind-state.json');
+  const live = new Map();
+
+  assert.ok(maybeRemind(ctx, session, settings, live), '第一次过线提醒');
+  session.append('user/message', {
+    id: 'u-band', role: 'user', content: [{ type: 'text', text: '接着聊。' }], source: { kind: 'user' },
+  }, { surfaceOp: 'append' });
+  session.append('assistant/message', {
+    message: {
+      id: 'a-band', role: 'assistant',
+      content: [{ type: 'text', text: '【留存备忘】\n这条是带里新写的，重启后也该算数。\n【/留存备忘】' }],
+      source: { kind: 'model' },
+    },
+    turn: 1,
+    step: 0,
+    stream: [],
+  }, { surfaceOp: 'append' });
+  assert.equal(maybeRemind(ctx, session, settings, live), null, '写过就停');
+  flushRemindState(stateFile, live);
+
+  const afterRestart = new Map();
+  hydrateRemindState(stateFile, afterRestart);
+  assert.equal(maybeRemind(ctx, session, settings, afterRestart), null, '重启后仍认这条备忘，不再提醒');
 });

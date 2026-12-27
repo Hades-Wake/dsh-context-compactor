@@ -2759,6 +2759,38 @@ function rescalePlan(plan, scale) {
 }
 
 /**
+ * 提醒状态落盘（0.2.23）。
+ *
+ * 内存里那张表记「这条压力带从哪一条开始、上次提醒在哪」，重启就没了。
+ * 12-26 23:36 重启后立刻提醒一次（她 23:21 刚写完备忘），就是这个原因。
+ * 落到 shadow 根目录下的 `remind-state.json`，一个会话一条，坏了也不影响裁剪。
+ */
+export function hydrateRemindState(file, map) {
+  if (!file) return;
+  try {
+    if (!fs.existsSync(file)) return;
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    for (const [id, value] of Object.entries(data ?? {})) {
+      if (!map.has(id) && value && typeof value === 'object') map.set(id, value);
+    }
+  } catch (error) {
+    trace({ ev: 'remind-state-error', op: 'load', error: String(error?.message ?? error) });
+  }
+}
+
+export function flushRemindState(file, map) {
+  if (!file) return;
+  try {
+    const data = {};
+    for (const [id, value] of map) data[id] = value;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(data), 'utf8');
+  } catch (error) {
+    trace({ ev: 'remind-state-error', op: 'save', error: String(error?.message ?? error) });
+  }
+}
+
+/**
  * 阈值提醒：压力进到 [remindAt, threshold) 这一段时，往会话里发一条提醒，
  * 让正在跑的自己先做「保存自己」（写备忘录/整理语气/补自述），再去撞自动裁剪。
  *
@@ -2792,26 +2824,37 @@ export function maybeRemind(ctx, session, settings, reminders, options = {}) {
   const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes : [];
   const lastSeq = nodes[nodes.length - 1];
 
-  // 0.2.22：冷却表里除了时间，还记「上次提醒时窗口到哪一条」。
+  // 0.2.22：冷却表里除了时间，还记两样：
+  //   entrySeq —— 这条压力带是从哪一条开始的（第一次过线时的窗口末尾）；
+  //   seq      —— 上次提醒时窗口到哪一条。
   // 只看时间会一直催：压力卡在 62% 不降，半小时一条，看着像每轮都在提醒。
-  const entry = reminders.get(session.id) ?? null;
-  const lastAt = typeof entry === 'number' ? entry : (entry?.at ?? 0);
-  const lastRemindSeq = entry !== null && typeof entry === 'object' && Number.isFinite(entry?.seq) ? entry.seq : null;
+  let entry = reminders.get(session.id) ?? null;
+  if (entry !== null && typeof entry === 'number') entry = { at: entry, seq: null, entrySeq: null };
+  if (entry === null) {
+    // 第一次进这条带：记下起点，后面认备忘就以它为基线。
+    entry = { at: 0, seq: null, entrySeq: Number.isFinite(lastSeq) ? lastSeq : null };
+    reminders.set(session.id, entry);
+  }
+  const lastAt = entry.at ?? 0;
+  const lastRemindSeq = Number.isFinite(entry.seq) ? entry.seq : null;
+  const bandEntrySeq = Number.isFinite(entry.entrySeq) ? entry.entrySeq : null;
   if (Date.now() - lastAt < settings.remindCooldownMs) {
     trace({ ev: 'remind-skip', why: 'cooldown' });
     return null;
   }
 
-  // 0.2.22（C 方案）：她已经在提醒之后写过【留存备忘】，就不再催。
-  // 只挡「提醒之后又写的那一份」——第一次过线照常提醒，提醒本身要有用；
-  // 裁剪把那段搬走、或压力回落到线以下（reminders 那条被删）后，下一轮过线重新提醒。
-  if (settings.memoGuard !== false && lastRemindSeq !== null && Number.isFinite(lastSeq) && lastSeq > lastRemindSeq) {
+  // 0.2.22（C 方案）：她在这条带里写过【留存备忘】，就不再催。
+  // 基线是「这条压力带开始的那一条」，不是「上次提醒」——12-27 凌晨 03:02 那次多催，
+  // 就是因为 23:36 重启后发了一条提醒、把她 23:21 刚写的备忘反衬成「提醒之前的旧账」。
+  // 第一次进带照常提醒；压力回落到线以下（那条记录被删）后重新算。
+  const memoBaseline = bandEntrySeq ?? lastRemindSeq;
+  if (settings.memoGuard !== false && memoBaseline !== null && Number.isFinite(lastSeq) && lastSeq > memoBaseline) {
     try {
       const inventory = buildInventory(session, ctx.tokenMeter);
       const memo = findMemo(inventory, settings.memoMarker, { minChars: settings.memoMinChars });
       const memoSeq = memo ? (inventory.items[memo.position]?.seq ?? null) : null;
-      if (memoSeq !== null && memoSeq > lastRemindSeq) {
-        trace({ ev: 'remind-skip', why: 'memo-done', memoSeq, lastRemindSeq, turn: memo.turn ?? null, chars: memo.chars });
+      if (memoSeq !== null && memoSeq > memoBaseline) {
+        trace({ ev: 'remind-skip', why: 'memo-done', memoSeq, baseline: memoBaseline, turn: memo.turn ?? null, chars: memo.chars });
         return null;
       }
     } catch (error) {
@@ -2873,7 +2916,7 @@ export function maybeRemind(ctx, session, settings, reminders, options = {}) {
         signal,
       );
       viaPrompt = true;
-      reminders.set(session.id, { at: Date.now(), seq: Number.isFinite(lastSeq) ? lastSeq : null });
+      reminders.set(session.id, { at: Date.now(), seq: Number.isFinite(lastSeq) ? lastSeq : null, entrySeq: bandEntrySeq ?? (Number.isFinite(lastSeq) ? lastSeq : null) });
       try {
         if (pending && typeof pending.catch === 'function') {
           pending.catch((error) => {
@@ -2904,7 +2947,7 @@ export function maybeRemind(ctx, session, settings, reminders, options = {}) {
       return null;
     }
   }
-  reminders.set(session.id, { at: Date.now(), seq: Number.isFinite(lastSeq) ? lastSeq : null });
+  reminders.set(session.id, { at: Date.now(), seq: Number.isFinite(lastSeq) ? lastSeq : null, entrySeq: bandEntrySeq ?? (Number.isFinite(lastSeq) ? lastSeq : null) });
   ctx.logger?.info?.(`[context-compactor] 已发阈值提醒（${viaPrompt ? 'prompt' : 'append'}）：pressure ${percent}%（提醒线 ${(remindAt * 100).toFixed(1)}%，触发线 ${thresholdPercent}%）`);
   trace({ ev: 'remind', via: viaPrompt ? 'prompt' : 'append', ratio: Number(pressure.ratio.toFixed(4)), percent });
   return { ratio: pressure.ratio, percent, via: viaPrompt ? 'prompt' : 'append' };
@@ -3289,6 +3332,10 @@ export function apply(ctx, config = {}) {
       : config.takeOverOfficialAuto !== false;
   const autoCooldowns = new Map();
   const autoReminders = new Map();
+  // 0.2.23：提醒状态落盘。重启会把内存里的「这条带从哪开始」清掉，
+  // 12-26 23:36 重启后立刻又提醒一次、把 23:21 刚写的备忘反衬成旧账，就是因为它。
+  const remindStateFile = path.join(root, 'remind-state.json');
+  hydrateRemindState(remindStateFile, autoReminders);
 
   // 0) 运行时轨迹：先开文件，再记一条 apply，出问题时能看出「这次到底加载了哪份代码、什么配置」。
   //    单测会直接调 apply（假 session），那些调用别写进真机日志。
@@ -3439,6 +3486,8 @@ export function apply(ctx, config = {}) {
             } catch (error) {
               ctx.logger?.warn?.(`[context-compactor] 阈值提醒失败：${error?.message ?? error}`);
               trace({ ev: 'remind-throw', error: String(error?.stack ?? error?.message ?? error) });
+            } finally {
+              flushRemindState(remindStateFile, autoReminders);
             }
             maybeAutoTrim(ctx, root, session, autoTrim, autoCooldowns).catch((error) => {
               ctx.logger?.warn?.(`[context-compactor] auto trim failed: ${error?.message ?? error}`);
