@@ -130,6 +130,13 @@ const SUMMARY_TIMEOUT_MS = 60_000;
 // 「模型返回空摘要」），大概率是思考型路由把 token 预算吃光、正文没轮到。
 // 摘要上限 3000 字，给 4096 个 token 留足余量；真空转也还有规则摘要兜底。
 const SUMMARY_MAX_TOKENS = 4096;
+/**
+ * 摘要不开思考（0.2.24）：12-28 真机两次摘要各跑 21 秒 / 24 秒，一个字正文没吐，
+ * 4096 的额度大概率被思考吃光，于是只能退回规则摘要——替身消息里就只剩切片，
+ * 温度全丢。摘要的工作是「把这段讲给她听」，不需要推理，直接把思考关掉：
+ * 又快又是正文。万一某家 provider 不认 off，会自动去掉这个参数重试一次。
+ */
+const SUMMARY_REASONING_EFFORT = 'off';
 /** 输入上限：几万 token 全塞给便宜模型既慢又贵，头尾各留一段就够。 */
 const SUMMARY_INPUT_MAX_CHARS = 48_000;
 /**
@@ -1667,7 +1674,7 @@ function withTailContext(cutText, inventory, endIdx, tailItems) {
  * 调一次模型写摘要。永远不抛：失败/超时都返回 {ok:false}，由调用方退回规则摘要。
  * 超时同时用 AbortController（让适配器停）和 Promise.race（防适配器不认 signal）。
  */
-async function summarizeWithModel(ctx, session, text, opts = {}) {
+export async function summarizeWithModel(ctx, session, text, opts = {}) {
   const started = Date.now();
   const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : SUMMARY_TIMEOUT_MS;
   const timeoutText = timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)}s` : `${timeoutMs}ms`;
@@ -1697,41 +1704,56 @@ async function summarizeWithModel(ctx, session, text, opts = {}) {
   });
 
   const prompt = summaryPromptFor(opts.summaryStyle, opts.summaryPrompt);
-  const run = async () => {
+  const messages = [{
+    role: 'user',
+    content: [{ type: 'text', text: `${prompt}\n\n---\n\n${clipForSummary(text)}` }],
+  }];
+  const runOnce = async (extra) => {
     let out = '';
     let usage = null;
     let finish = null;
+    let reasoningChars = 0;
     const stream = llm.stream({
       provider: target.provider,
       model: target.model,
-      messages: [{
-        role: 'user',
-        content: [{ type: 'text', text: `${prompt}\n\n---\n\n${clipForSummary(text)}` }],
-      }],
+      messages,
       maxTokens: SUMMARY_MAX_TOKENS,
       sessionId: session?.id,
       purpose: 'compaction',
       signal: controller.signal,
+      ...extra,
     });
     for await (const chunk of stream) {
       if (chunk?.type === 'text-delta') out += chunk.text;
+      else if (chunk?.type === 'reasoning-delta') reasoningChars += String(chunk.text ?? '').length;
       else if (chunk?.type === 'usage') usage = chunk.usage ?? usage;
       else if (chunk?.type === 'finish') finish = chunk.reason ?? finish;
     }
     if (finish && (finish.kind === 'error' || finish.kind === 'aborted')) {
       throw new Error(`模型摘要失败：${finish.failure?.message ?? finish.kind}`);
     }
-    return { text: out.trim(), usage };
+    return { text: out.trim(), usage, finish, reasoningChars };
+  };
+  // 0.2.24：先带 reasoningEffort:'off'；这家 provider 不认就剥掉再来一次。
+  const run = async () => {
+    try {
+      return await runOnce({ reasoningEffort: SUMMARY_REASONING_EFFORT });
+    } catch (error) {
+      const note = String(error?.message ?? error);
+      if (!/UNSUPPORTED_REASONING_EFFORT|does not support reasoning effort/i.test(note)) throw error;
+      return runOnce({});
+    }
   };
 
   try {
-    const { text: out, usage } = await Promise.race([run(), timeout]);
+    const { text: out, usage, finish, reasoningChars } = await Promise.race([run(), timeout]);
     const ms = Date.now() - started;
     if (out.length === 0) {
-      // 0.2.19：把 finish 带出来。空摘要最常见的两种是思考吃光 token（kind: max_tokens）
-      // 和路由把正文丢了；不写清就只能猜。
+      // 0.2.24：finish 原来写成 run() 里的局部变量，走到这儿就 ReferenceError，
+      // 真原因（max_tokens / 空转）全被「finish is not defined」盖住了。现在带出来。
       const finishNote = finish ? `（finish: ${typeof finish === 'string' ? finish : JSON.stringify(finish)}）` : '';
-      return { ok: false, reason: `模型返回空摘要${finishNote}`, ms, provider: target.provider, model: target.model };
+      const thinkNote = reasoningChars > 0 ? `（思考 ${reasoningChars} 字，正文 0 字）` : '';
+      return { ok: false, reason: `模型返回空摘要${finishNote}${thinkNote}`, ms, provider: target.provider, model: target.model };
     }
     return {
       ok: true,
@@ -1893,11 +1915,19 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
         };
       }
 
-      // 模型摘要是异步的（最长 60 秒）。这期间用户可能又发了一条消息，
-      // 那样 seq 区间和 surface 已经对不上，硬替会打乱顺序——直接放弃这一轮，什么都不改。
-      const surfaceNow = Array.isArray(session.surface?.nodes) ? session.surface.nodes.length : null;
-      if (surfaceNow !== null && surfaceNow !== inventory.items.length) {
-        throw new Error('会话在生成摘要期间有新消息，本次裁剪放弃（未改动会话）');
+      // 模型摘要是异步的（最长 60 秒）。这期间她可能又说了几句——但只是往后追加，
+      // 裁区间本身没动，surfaceOp 用的是 seq 不是下标，照样安全。
+      // 0.2.24：原来一律比对「节点总数」，19:57 那次就是摘要跑到一半她说了句话、
+      // 总数变了整轮放弃（裁了 0，压力继续涨）。现在只验裁区间的两端 seq 还在原位，
+      // 追加的对话留在替身消息之后，顺序不乱。
+      const after = buildInventory(session, ctx.tokenMeter);
+      const intact =
+        after.items.length >= inventory.items.length &&
+        after.items[startIdx]?.seq === shadowedSeqs[0] &&
+        after.items[endIdx]?.seq === shadowedSeqs[shadowedSeqs.length - 1];
+      if (!intact) {
+        trace({ ev: 'trim-abort', reason: 'range-changed', startIdx, endIdx, seqStart: shadowedSeqs[0], seqEnd: shadowedSeqs[shadowedSeqs.length - 1], nodesBefore: inventory.items.length, nodesAfter: after.items.length });
+        throw new Error('会话在生成摘要期间被改动（裁区间的 seq 已不在原位），本次裁剪放弃（未改动会话）');
       }
     }
   }
@@ -3281,6 +3311,23 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   if (plan.reached === false) {
     ctx.logger?.warn?.(`[context-compactor] 未达目标/超上限：想要 ${Math.round(plan.target)} tokens，实际释放 ${Math.round(plan.released)}`);
   }
+  // 0.2.24：成功也落一行轨迹。以前只有 candidate/plan，裁成了没有成功记录，
+  // 19:58 那次到底落没落地只能靠翻会话日志和 shadow 时间戳反推。
+  trace({
+    ev: 'trim',
+    count: result.count,
+    releasedEst: Math.round(result.removedTokens),
+    beforeTokens: result.beforeTokens,
+    afterTokens: result.afterTokens,
+    ratioBefore: Number(pressure.ratio.toFixed(4)),
+    ratioAfter: pressure.contextWindow > 0 ? Number((result.afterTokens / pressure.contextWindow).toFixed(4)) : null,
+    summarySource: result.summarySource,
+    summaryMs: result.summaryMs,
+    reached: plan.reached !== false,
+    capped: plan.capped === true,
+    overCap: plan.overCap === true,
+    cutId: result.cutId,
+  });
   return result;
 }
 
@@ -3491,6 +3538,7 @@ export function apply(ctx, config = {}) {
             }
             maybeAutoTrim(ctx, root, session, autoTrim, autoCooldowns).catch((error) => {
               ctx.logger?.warn?.(`[context-compactor] auto trim failed: ${error?.message ?? error}`);
+              trace({ ev: 'trim-error', error: String(error?.message ?? error) });
             });
           });
       });

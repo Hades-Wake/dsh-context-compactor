@@ -1,3 +1,40 @@
+# 0.2.24 摘要不再被思考吃光 + 裁剪不再因为「她中途说了一句话」整轮放弃
+
+基线是 0.2.23。
+
+12-28 19:57 真机第一次到线（70.4%），自动裁剪启动，找到她的备忘（第 197 轮，pos 1438），
+21 秒后日志写 `summary ok:false reason:"finish is not defined"`，没有裁剪。
+
+查出来是两件事叠在一起：
+
+1. **`finish` 是 `run()` 里的局部变量，空摘要分支却在外层引用它** —— 一走到「模型返回空摘要」就
+   抛 `ReferenceError: finish is not defined`，被外层 `catch` 吞成 `reason`，把真实原因
+   （`max_tokens` / 思考吃光额度）盖成了这句假话。
+2. **摘要本身真的空转**。两次都是 21 / 24 秒、4096 token、正文 0 字——思考型路由把额度吃光了。
+   这个会话是聊天用的，摘要的任务是「把这段讲给她听」，不需要推理。
+
+改法：
+
+- 摘要请求带 `reasoningEffort: 'off'`（新常量 `SUMMARY_REASONING_EFFORT`）。provider 不认这个
+  参数时自动剥掉重试一次，不因为一家不支持就退回规则摘要。
+- `run()` 拆成 `runOnce(extra)`，把 `text` / `usage` / `finish` / `reasoningChars` 一起带出来；
+  空摘要的 `reason` 写成「模型返回空摘要（finish: …）（思考 N 字，正文 0 字）」，下次一看就知道是谁的问题。
+- **裁剪的时序判据放宽**：原来摘要期间只要节点总数变了就整轮放弃（她中途说句话就白跑）。
+  现在只验「裁区间的两端 seq 还在原位」——追加的新消息排在替身消息之后，`surfaceOp` 用的是
+  seq 不是下标，顺序不会乱；只有区间真被改动才放弃，并落一条 `trim-abort reason:range-changed`。
+- 补两条轨迹：裁剪成功落 `trim`（含 released/before/after/summarySource/cutId），失败落
+  `trim-error`。以前 `ctx.logger.warn` 只进 UI、不落 runtime.log，抛错根本看不见。
+
+**测试**：新增 `test/summary.test.mjs` 4 条（空摘要不再 ReferenceError、只有思考时写清字数、
+默认带 off、provider 不认 off 时重试一次）。`npm test` 97 通过。
+
+**真机备注**：19:58:39 那次裁剪其实**落地了**（`cut-20261228-195815-8683b5`，index 5–1153、
+1149 条、275,385 tokens est；会话日志 seq 10365 是替身消息；surface 重放 428 节点、0 badOps）。
+她看到的 71.4% 是 `session_projcache` 的 `contextPressure` 投影滞后（快照 mtime 19:58:44），
+不是没裁。这一版之后要重启宿主才生效。
+
+---
+
 # 0.2.23 提醒的基线改成「这条带从哪开始」+ 状态落盘
 
 基线是 0.2.22。
