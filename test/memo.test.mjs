@@ -100,7 +100,7 @@ function makeHarness({ tokensPerNode = 100, contextWindow = 1000, pressureTokens
 
 const pointerText = (session) =>
   session.events
-    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
+    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor' && event.data?.source?.part !== 'tail-anchor')
     .at(-1).data.content[0].text;
 
 test('findMemo：只认最近一份、按收尾标记截断、取不到就跳过', () => {
@@ -286,3 +286,4 @@ test('提醒状态落盘：重启后仍记得她写过备忘，不再多催一�
   hydrateRemindState(stateFile, afterRestart);
   assert.equal(maybeRemind(ctx, session, settings, afterRestart), null, '重启后仍认这条备忘，不再提醒');
 });
+

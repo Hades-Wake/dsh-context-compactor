@@ -2012,6 +2012,25 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
     throw new Error(`context-compactor: surface 替换失败（shadow 已保存，会话未改动）：${error instanceof Error ? error.message : String(error)}`);
   }
 
+  // 0.2.25：语言锚只挂在替身消息末尾是不够的——替身消息在窗口开头，离下一轮隔了
+  // 十几二十万 token，模型推理语言盯的是离得最近的那几条（12-28 20:10 真机：
+  // 替身消息末行明明写着「思考和回答一律用中文」，她那一轮仍然整段英文推理）。
+  // 所以裁完再补一条极短的锚，位置就在窗口末尾，紧挨她下一句话；每次裁剪只补一条。
+  let tailAnchorSeq = null;
+  if (opts.tailAnchor !== false && languageAnchor.length > 0) {
+    try {
+      const appended = session.append('user/message', {
+        id: randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text: `[插件语言锚｜不是她说的话] ${languageAnchor}` }],
+        source: { kind: SOURCE_KIND, cutId, part: 'tail-anchor' },
+      }, { surfaceOp: 'append' });
+      tailAnchorSeq = appended.seq;
+    } catch (error) {
+      trace({ ev: 'tail-anchor-error', error: String(error?.message ?? error) });
+    }
+  }
+
   let flushError = null;
   try {
     await ctx.sessions.flush(session);
@@ -2024,6 +2043,7 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
     cutId,
     saved,
     replacementSeq,
+    tailAnchorSeq,
     beforeTokens,
     afterTokens: afterInventory.totalTokens,
     beforeNodes,
@@ -2473,6 +2493,8 @@ export function autoTrimSettings(config) {
     summaryPrompt,
     languageHint,
     languageAnchor,
+    // 0.2.25：裁完在窗口末尾补一条极短的语言锚（紧挨她下一句话），默认开。
+    tailAnchor: config?.tailAnchor !== false,
     summaryTail,
     remindAt,
     remindCooldownMs,
@@ -3262,6 +3284,7 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     summaryPrompt: settings.summaryPrompt,
     languageHint: settings.languageHint,
     languageAnchor: settings.languageAnchor,
+    tailAnchor: settings.tailAnchor,
     summaryTail: settings.summaryTail,
     memo: memoCarry,
     retention: settings.retention ?? RETENTION_DEFAULT,
@@ -3327,6 +3350,7 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     capped: plan.capped === true,
     overCap: plan.overCap === true,
     cutId: result.cutId,
+    tailAnchor: result.tailAnchorSeq ?? null,
   });
   return result;
 }
@@ -3428,6 +3452,7 @@ export function apply(ctx, config = {}) {
     memoMinChars: autoTrim.memoMinChars,
     // 0.2.19 起：确认语言锚是不是新位置那版（有 languageAnchorChars 才是）。
     languageAnchorChars: typeof autoTrim.languageAnchor === 'string' ? autoTrim.languageAnchor.length : null,
+    tailAnchor: autoTrim.tailAnchor !== false,
     // 0.2.20 起：折叠设置也写进 apply，重启后一眼确认跑的是这版。
     foldReminders: autoTrim.foldReminders,
     foldKeepRecent: autoTrim.foldKeepRecent,

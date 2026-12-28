@@ -252,7 +252,8 @@ test('trim writes shadow (with intent) then replaces the surface', async (t) => 
 
   assert.match(report, /裁剪完成/);
   const after = [...session.surface.nodes];
-  assert.equal(after.length, before.length - 1);
+  // 0.2.25：替身消息顶掉两条、再在窗口末尾补一条语言锚，节点数不变。
+  assert.equal(after.length, before.length);
   assert.notDeepEqual(after, before);
 
   const dir = path.join(harness.root, session.id);
@@ -269,10 +270,16 @@ test('trim writes shadow (with intent) then replaces the surface', async (t) => 
 
   const replacement = session.eventAt(after[after.length - 1] ?? after[0]);
   const replacementText = session.events
-    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
+    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor' && event.data?.source?.part !== 'tail-anchor')
     .at(-1)?.data.content[0].text ?? '';
   assert.match(replacementText, /裁这段时我在追：在查 token 统计为什么对不上/);
   assert.ok(replacement);
+
+  // 0.2.25：语言锚还要贴着窗口末尾再落一条，离下一轮最近。
+  const last = session.eventAt(after[after.length - 1]);
+  const lastText = last?.data?.content?.[0]?.text ?? '';
+  assert.match(lastText, /思考和回答一律用中文/);
+  assert.equal(last?.data?.source?.part, 'tail-anchor');
 });
 
 test('shadow write failure leaves the session untouched', async (t) => {
@@ -438,10 +445,11 @@ test('maybeAutoTrim fires over threshold with an auto intent and respects cooldo
   const result = await maybeAutoTrim(harness.ctx, harness.root, session, settings, cooldowns);
   assert.ok(result, 'auto trim ran');
   assert.match(result.intent, /^自动：压力 \d+\.\d%；开头是「/);
-  assert.equal(session.surface.nodes.length, beforeNodes - 1, 'two nodes replaced by one');
+  // 0.2.25：两条被一条替身顶掉、末尾再补一条语言锚，节点数正好扯平。
+  assert.equal(session.surface.nodes.length, beforeNodes, 'two nodes replaced by one, plus one tail anchor');
 
   const replacement = session.events
-    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
+    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor' && event.data?.source?.part !== 'tail-anchor')
     .at(-1);
   assert.ok(replacement, 'replacement message appended');
   assert.match(replacement.data.content[0].text, /自动：压力/);
@@ -689,3 +697,4 @@ test('provideGateService 在 provide 不可用时不抛、只降级', () => {
   assert.equal(provideGateService(ctx, state), false);
   assert.equal(state.gate, false);
 });
+

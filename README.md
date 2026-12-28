@@ -193,6 +193,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 - `remindAsPrompt: false`：提醒不替她开一轮，退回「追加进会话、下一轮才读到」（默认 `true`，走 `sessionController.prompt`）。
 - `summaryStyle` / `summaryPrompt` / `summaryTailItems`：摘要的口径，以及要不要附上裁后的尾巴。
 - `languageHint`：裁完写进替身消息的一句锚（比如「继续用中文」）；留空就不写。
+- `languageAnchor` / `tailAnchor`：语言锚的正文，以及裁完要不要在窗口末尾再补一条极短的（默认 `true`）。替身消息在窗口开头，离下一轮隔十几万 token，只挂在那里常常压不住英文推理；末尾这条紧挨她下一句话。
 - `retention`：shadow 存档留多少份 / 多少天 / 多少字节，0 = 不限。
 
 改完重启宿主生效（运行时把插件目录 link 进去时，改源目录也是重启生效）。

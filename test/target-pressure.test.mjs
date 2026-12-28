@@ -269,7 +269,7 @@ test('overCapPolicy skip 时不裁，默认 trim 仍然裁', async (t) => {
   assert.ok(trimResult, '默认 trim 策略仍然动');
   assert.equal(trimResult.count, 1, 'overCap 只裁第一个平衡节点');
   const replacement = trimmed.events
-    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
+    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor' && event.data?.source?.part !== 'tail-anchor')
     .at(-1);
   assert.ok(replacement, 'overCap 也留下替身消息');
 });
@@ -387,9 +387,9 @@ test('端到端：按目标线裁剪，并把存档统计写进 context_inspect'
 
   assert.ok(result, '应该动手了');
   assert.equal(result.count, 6, '800 → 目标 200，要释放 600，六条 100 到 600 才够');
-  // mock 里每条节点固定 100 tokens，替身消息也算一条 100；
-  // 真实环境替身只有几百 token。6 条裁掉后剩 3 条 = 300，目标 200 加一个节点的粒度偏差。
-  assert.ok(result.afterTokens / 1000 <= 0.35, '裁完接近 20%（节点粒度偏差内）');
+  // mock 里每条节点固定 100 tokens，替身消息也算一条 100；末尾那条语言锚在 mock 里同样算 100
+  // （真机只有二十来个 token）。6 条裁掉后剩 3 条 + 锚 = 400，目标 200 加节点粒度偏差。
+  assert.ok(result.afterTokens / 1000 <= 0.45, '裁完接近 20%（节点粒度偏差内）');
 
   const inspect = await registered.get('context_inspect').execute({}, { agent: { session } });
   const report = inspect.report;
@@ -399,7 +399,7 @@ test('端到端：按目标线裁剪，并把存档统计写进 context_inspect'
 
   // 替身消息正文用的是模型摘要，不是规则切片。
   const replacement = session.events
-    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
+    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor' && event.data?.source?.part !== 'tail-anchor')
     .at(-1);
   const text = replacement.data.content[0].text;
   assert.equal(result.summarySource, 'model');
@@ -455,7 +455,7 @@ test('模型失败时退回规则摘要，裁剪照常进行', async (t) => {
   assert.ok(result.removedTokens > 0);
 
   const replacement = session.events
-    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
+    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor' && event.data?.source?.part !== 'tail-anchor')
     .at(-1);
   const text = replacement.data.content[0].text;
   // 默认是聊天风格（chat）：兜底摘要留关系、情绪、原话，不写工作进度和文件。

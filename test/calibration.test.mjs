@@ -121,11 +121,12 @@ test('口径换算：压力是估算量的两倍时，按目标停，不会一�
   assert.equal(result.count, 13, `应当按目标裁 13 条，实际 ${result.count}`);
 
   const pointer = session.events
-    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
+    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor' && event.data?.source?.part !== 'tail-anchor')
     .at(-1);
   assert.ok(pointer, '替身消息写进去了');
-  // 剩下的历史还在（不是全部清空）：surface 17 → 5 条（system + 3 条尾巴 + 替身）
-  assert.equal(session.surface.nodes.length, 5, '尾巴要留着，不能裁到只剩替身');
+  // 剩下的历史还在（不是全部清空）：surface 17 → 5 条（system + 3 条尾巴 + 替身），
+  // 0.2.25 又在末尾补了一条语言锚 → 6 条。
+  assert.equal(session.surface.nodes.length, 6, '尾巴要留着，不能裁到只剩替身');
 });
 
 test('语言锚：languageAnch 落在替身消息最后一行，languageHint 留在开头', async (t) => {
@@ -148,7 +149,7 @@ test('语言锚：languageAnch 落在替身消息最后一行，languageHint 留
   );
   assert.ok(result);
   const text = session.events
-    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
+    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor' && event.data?.source?.part !== 'tail-anchor')
     .at(-1).data.content[0].text;
   const lines = text.split('\n').filter((line) => line.trim().length > 0);
   assert.equal(lines.at(-1), anchor, '语言锚必须是最后一行');
@@ -261,7 +262,7 @@ test('聊天风格：规则兜底抓到喜好句和原话，不写工作段落',
   const result = await maybeAutoTrim(ctx, root, session, settings, new Map());
   assert.ok(result);
   const text = session.events
-    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor')
+    .filter((event) => event.type === 'user/message' && event.data?.source?.kind === 'plugin:dsh-context-compactor' && event.data?.source?.part !== 'tail-anchor')
     .at(-1).data.content[0].text;
   assert.match(text, /## 这段从哪开始/);
   assert.match(text, /## 原话/);
@@ -346,3 +347,4 @@ test('阈值提醒：prompt 异步被拒时退回 append，不留空窗', async 
   const appended = session.events.filter((event) => event.data?.source?.reminder === true);
   assert.equal(appended.length, 1, '被拒之后 append 兜住');
 });
+
