@@ -2064,6 +2064,353 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
   };
 }
 
+// ---------------------------------------------------------------------------
+// 0.2.26 噪声小切（入站卸载 + 规则清理）
+//
+// 思路来自 DSH Live Compact / Penro Loop 的两层：规则能认出来的陈旧工具输出，
+// 用确定性小切收掉，不请模型写摘要。但这里的保护比那套更硬，因为这条会话是她的：
+//   1) 最近 N 轮的工具结果一律不动（她常在一轮里连着开好几次页面/文件）；
+//   2) 记忆文件（DIARY/说话/HANDOFF/待办/AGENTS/分岔/B站评论/救急）的读回结果不动；
+//   3) 今天的日记还没写，今天产生的所有节点都不动；
+//   4) 卸载通告必须带结构化预览（含数字/链接的行）＋回读提示——她不会主动去 restore；
+//   5) 只动可替代的噪声：重复读取、失败调用、超长旧输出。
+//
+// 替换的是工具结果节点本身（同 callId 的 tool/result），不是新塞一条 user 消息：
+// 这样工具调用配对不会被拆开，后面的边界检查照旧成立。
+// ---------------------------------------------------------------------------
+const NOISE_MIN_CHARS_DEFAULT = 12_000;
+const NOISE_PROTECT_TURNS_DEFAULT = 2;
+const NOISE_MAX_PER_ROUND_DEFAULT = 12;
+const NOISE_HEAD_CHARS = 400;
+const NOISE_TAIL_CHARS = 200;
+const NOISE_KEY_LINES = 12;
+/** 她的记忆文件：名字里带这些词的读回结果永远不进噪声候选。 */
+const MEMORY_FILE_RE = /(DIARY|说话|HANDOFF|待办|AGENTS|分岔|B站评论|救急)/i;
+
+export function noiseCutSettings(config) {
+  const raw = config?.noiseCut && typeof config.noiseCut === 'object' ? config.noiseCut : {};
+  const pickInt = (value, fallback, min) => {
+    const num = Number(value);
+    return Number.isInteger(num) && num >= min ? num : fallback;
+  };
+  return {
+    // 默认开：只切工具输出里的噪声，模型摘要照旧是主力。
+    enabled: raw.enabled !== false && config?.noiseCut !== false,
+    minChars: pickInt(raw.minChars, NOISE_MIN_CHARS_DEFAULT, 1_000),
+    protectTurns: pickInt(raw.protectTurns, NOISE_PROTECT_TURNS_DEFAULT, 0),
+    maxPerRound: pickInt(raw.maxPerRound, NOISE_MAX_PER_ROUND_DEFAULT, 1),
+  };
+}
+
+function localDayStart(ms) {
+  const date = new Date(ms);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
+}
+
+/** callId → { name, args, seq }，用来把工具结果对上它的调用（工具名、文件路径都在调用参数里）。 */
+function toolCallsOf(session) {
+  const byId = new Map();
+  for (const event of sessionEvents(session)) {
+    if (event?.type !== 'assistant/message') continue;
+    const message = eventMessage(event);
+    const content = Array.isArray(message?.content) ? message.content : [];
+    for (const block of content) {
+      if (!block || block.type !== 'tool-call' || typeof block.id !== 'string') continue;
+      let args = {};
+      try {
+        args = typeof block.arguments === 'string' && block.arguments.length > 0 ? JSON.parse(block.arguments) : {};
+      } catch {
+        args = {};
+      }
+      byId.set(block.id, { name: typeof block.name === 'string' ? block.name : 'tool', args, seq: event.seq });
+    }
+  }
+  return byId;
+}
+
+function toolResultInfo(event, calls) {
+  if (!event || event.type !== 'tool/result') return null;
+  const message = eventMessage(event);
+  const text = messageText(message);
+  const callId = typeof message?.toolCallId === 'string' ? message.toolCallId : '';
+  const call = calls.get(callId) ?? null;
+  const args = call?.args ?? {};
+  const metaPath = typeof event?.data?.meta?.path === 'string' ? event.data.meta.path : '';
+  const argPath = typeof args.file_path === 'string' ? args.file_path : (typeof args.path === 'string' ? args.path : '');
+  return {
+    callId,
+    tool: call?.name ?? 'tool',
+    path: metaPath.length > 0 ? metaPath : argPath,
+    text,
+    chars: text.length,
+    isError: message?.isError === true,
+    message,
+  };
+}
+
+/** 含数字或链接的行：卸载后她写日记要用的播放量、时长、URL 基本都在这类行里。 */
+function keyLinesOf(text, limit = NOISE_KEY_LINES) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of String(text).split('\n')) {
+    const line = raw.trim();
+    if (line.length < 8 || line.length > 160) continue;
+    if (!/[0-9]|https?:\/\//.test(line)) continue;
+    if (seen.has(line)) continue;
+    seen.add(line);
+    out.push(line);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function noiseNoticeText({ cutId, tool, path, chars, tokens, text, kind }) {
+  const head = String(text).slice(0, NOISE_HEAD_CHARS);
+  const tail = String(text).length > NOISE_HEAD_CHARS + NOISE_TAIL_CHARS ? String(text).slice(-NOISE_TAIL_CHARS) : '';
+  const keys = keyLinesOf(text);
+  const lines = [
+    `[上下文卸载 · ${cutId}] 工具 ${tool} 的输出（${formatInt(chars)} 字，约 ${formatInt(tokens)} tokens）已搬进 shadow，窗口里只留要点和预览。`,
+  ];
+  if (path) lines.push(`文件：${path}`);
+  if (kind === 'duplicate') lines.push('原因：同一文件更早的一次读取，已被后面那次覆盖。');
+  else if (kind === 'failed') lines.push('原因：这次调用失败了，旧报错不再占窗口。');
+  else lines.push('原因：输出太长，且已经过了几轮。');
+  if (keys.length > 0) {
+    lines.push('结论行（含数字/链接）：');
+    for (const key of keys) lines.push(`· ${key}`);
+  }
+  lines.push('开头预览：');
+  lines.push(head);
+  if (tail) {
+    lines.push('……（中间略）……');
+    lines.push('结尾：');
+    lines.push(tail);
+  }
+  lines.push(`要原文：context_shadow（action: "read", id: "${cutId}"）。写日记、引用原话或核对数字之前先读回，别凭印象。`);
+  return lines.join('\n');
+}
+
+function writeNoiseEntry(root, session, { cutId, item, info, kind }) {
+  const entry = {
+    cutId,
+    createdAt: new Date().toISOString(),
+    kind: 'noise',
+    session: session.id,
+    range: {
+      fromIndex: item.index,
+      toIndex: item.index,
+      startSeq: item.seq,
+      endSeq: item.seq,
+      count: 1,
+      tokens: item.tokens,
+    },
+    intent: `工具 ${info.tool} 输出卸载（${kind}）`,
+    reason: `noise-${kind}`,
+    items: [{
+      index: item.index,
+      seq: item.seq,
+      turn: item.turn,
+      role: 'tool',
+      kind: 'tool-result',
+      tokens: item.tokens,
+      text: info.text,
+    }],
+  };
+  const saved = writeShadow(root, session, entry);
+  appendShadowIndex(saved, entry);
+  return { entry, saved };
+}
+
+/** 把一个工具结果节点换成卸载通告（同 callId，配对不断）。 */
+function replaceNoiseNode(session, { item, info, cutId, text, event }) {
+  const notice = {
+    role: 'tool',
+    source: { kind: 'tool', callId: info.callId, notice: cutId, part: 'noise-offload' },
+    toolCallId: info.callId,
+    content: [{ type: 'text', text }],
+    isError: false,
+    id: randomUUID(),
+  };
+  session.append('tool/result', {
+    turn: event?.data?.turn ?? item.turn,
+    step: event?.data?.step ?? 0,
+    message: notice,
+    meta: typeof event?.data?.meta?.cwd === 'string' ? { cwd: event.data.meta.cwd } : {},
+  }, {
+    surfaceOp: { op: 'replace', startSeq: item.seq, endSeq: item.seq },
+    sourceEventSeqs: [item.seq],
+  });
+}
+
+/** 今天有没有写过 DIARY.md（edit / write 的调用参数里有 DIARY）。 */
+function diaryWrittenToday(session, calls) {
+  const todayStart = localDayStart(Date.now());
+  for (const event of sessionEvents(session)) {
+    if (!event || event.type !== 'assistant/message') continue;
+    if (!(event.time >= todayStart)) continue;
+    const message = eventMessage(event);
+    const content = Array.isArray(message?.content) ? message.content : [];
+    for (const block of content) {
+      if (!block || block.type !== 'tool-call') continue;
+      if (block.name !== 'edit' && block.name !== 'write') continue;
+      const call = calls.get(block.id);
+      const file = call?.args?.file_path ?? call?.args?.path ?? '';
+      if (typeof file === 'string' && /DIARY\.md$/i.test(file)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 永远不能动的节点：开头几条、替身消息 / 插件通告、系统提示、她记忆文件的读回。
+ * 噪声小切和自动裁剪都必须绕开。
+ *
+ * 「最近 N 轮」和「今天还没写日记就锁今天」这两条只约束噪声小切，不约束模型裁剪：
+ * 裁剪动的是窗口前段，本来就碰不到尾巴；硬锁会把今天的长会话永远锁死。
+ */
+function protectedNodeSeqs(session, inventory, settings, calls) {
+  const seqs = new Set();
+  const items = inventory.items;
+  if (items.length === 0) return seqs;
+  const keepHead = Number.isInteger(settings.keepHead) ? settings.keepHead : 0;
+
+  for (const item of items) {
+    if (item.index <= keepHead) { seqs.add(item.seq); continue; }
+    if (item.isReplacement) { seqs.add(item.seq); continue; }
+    if (item.role === 'system' || item.role === 'developer') { seqs.add(item.seq); continue; }
+    if (item.role === 'tool') {
+      const info = toolResultInfo(session.eventAt(item.seq), calls);
+      if (info && info.path && MEMORY_FILE_RE.test(info.path)) seqs.add(item.seq);
+    }
+  }
+  return seqs;
+}
+
+/**
+ * 规则小切：重复读取、失败调用、超长旧输出。只在自动裁剪这一轮里跑（压力过线时），
+ * 不额外增加每轮的缓存抖动；压回线下就整轮不叫模型。
+ */
+async function applyNoiseCuts(ctx, root, session, inventory, settings, protectedSeqs) {
+  const calls = toolCallsOf(session);
+  const noise = settings.noiseCut ?? noiseCutSettings({});
+  const items = inventory.items;
+  if (items.length === 0) return { applied: 0, released: 0, cutIds: [] };
+  const maxTurn = items[items.length - 1].turn ?? 0;
+  const lastIndexByPath = new Map();
+  for (const item of items) {
+    if (item.role !== 'tool') continue;
+    const info = toolResultInfo(session.eventAt(item.seq), calls);
+    if (info && info.tool === 'read' && info.path) lastIndexByPath.set(info.path, item.index);
+  }
+
+  const candidates = [];
+  const diaryDone = diaryWrittenToday(session, calls);
+  const todayStart = localDayStart(Date.now());
+  for (const item of items) {
+    if (item.isReplacement || item.role !== 'tool') continue;
+    if (protectedSeqs.has(item.seq)) continue;
+    // 最近 N 轮里她可能正在同一次操作里连着读好几个文件，这些都先别动。
+    if (noise.protectTurns > 0 && item.turn > maxTurn - noise.protectTurns) continue;
+    const event = session.eventAt(item.seq);
+    // 今天的日记还没写：今天进窗口的东西一律不卸载，那是她写日记的素材。
+    if (!diaryDone) {
+      const time = Number(event?.time);
+      if (Number.isFinite(time) && time >= todayStart) continue;
+    }
+    const source = event?.data?.message?.source;
+    if (source && source.part === 'noise-offload') continue;
+    const info = toolResultInfo(event, calls);
+    if (!info || info.chars === 0) continue;
+    if (info.path && MEMORY_FILE_RE.test(info.path)) continue;
+
+    let kind = null;
+    // 重复读取的门槛更低：同一份文件被后来的那次覆盖了，旧的那份确定没用。
+    const duplicateMin = Math.max(1_500, Math.floor(noise.minChars / 4));
+    if (info.isError) kind = 'failed';
+    else if (info.tool === 'read' && info.path && (lastIndexByPath.get(info.path) ?? 0) > item.index && info.chars >= duplicateMin) kind = 'duplicate';
+    else if (info.chars >= noise.minChars) kind = 'oversized';
+    if (kind === null) continue;
+    candidates.push({ item, info, kind, event });
+    if (candidates.length >= noise.maxPerRound) break;
+  }
+
+  let applied = 0;
+  let released = 0;
+  let skippedGain = 0;
+  const cutIds = [];
+  for (const candidate of candidates) {
+    const { item, info, kind, event } = candidate;
+    try {
+      const cutId = `noise-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
+      const text = noiseNoticeText({
+        cutId,
+        tool: info.tool,
+        path: info.path,
+        chars: info.chars,
+        tokens: item.tokens,
+        text: info.text,
+        kind,
+      });
+      // 通告本身也占窗口：留不到一半就算白折腾（还多一次缓存抖动），干脆不切。
+      if (text.length > info.chars * 0.5 || info.chars - text.length < 400) {
+        skippedGain += 1;
+        continue;
+      }
+      writeNoiseEntry(root, session, { cutId, item, info, kind });
+      replaceNoiseNode(session, { item, info, cutId, text, event });
+      applied += 1;
+      released += item.tokens;
+      cutIds.push(cutId);
+    } catch (error) {
+      trace({ ev: 'noise-cut-error', seq: item.seq, error: String(error?.message ?? error) });
+    }
+  }
+  if (applied > 0) {
+    trace({
+      ev: 'noise-cut',
+      applied,
+      skippedGain,
+      releasedEst: Math.round(released),
+      cutIds: cutIds.slice(0, 5),
+      byKind: candidates.reduce((acc, one) => { acc[one.kind] = (acc[one.kind] ?? 0) + 1; return acc; }, {}),
+    });
+  }
+  return { applied, released, cutIds };
+}
+
+/**
+ * 0.2.26：裁剪计划撞上受保护节点时，把终点往前收到最近的平衡边界。
+ *
+ * 保护的顺序是死的：记忆文件的读回、最近几轮的工具结果、今天还没写日记时的今天，
+ * 都不能进裁剪区间。收不回来（前面没有平衡边界）就整轮不动——宁可这次不裁，
+ * 也不能让她丢掉写日记要用的东西。
+ */
+export function clipPlanAgainstProtected(inventory, plan, protectedSeqs) {
+  if (!plan || !protectedSeqs || protectedSeqs.size === 0) return plan;
+  const items = inventory.items;
+  let firstProtected = -1;
+  for (let i = plan.startIdx; i <= plan.endIdx; i += 1) {
+    if (protectedSeqs.has(items[i].seq)) {
+      firstProtected = i;
+      break;
+    }
+  }
+  if (firstProtected === -1) return plan;
+  let endIdx = -1;
+  for (let i = firstProtected - 1; i > plan.startIdx; i -= 1) {
+    const item = items[i];
+    if (item.endBalanced && !item.hasOpenToolCall) {
+      endIdx = i;
+      break;
+    }
+  }
+  if (endIdx === -1) return { ...plan, blocked: 'protected', released: 0 };
+  const released = removedTokensOf(inventory, plan.startIdx, endIdx);
+  if (!(released > 0)) return { ...plan, blocked: 'protected', released: 0 };
+  return { ...plan, endIdx, released, clippedByProtected: true, protectedAt: firstProtected };
+}
+
 /**
  * 跨会话访问策略：off（默认）/ read / all。
  * 模型不能给自己授权——这是运维配置，不是工具参数。
@@ -2495,6 +2842,8 @@ export function autoTrimSettings(config) {
     languageAnchor,
     // 0.2.25：裁完在窗口末尾补一条极短的语言锚（紧挨她下一句话），默认开。
     tailAnchor: config?.tailAnchor !== false,
+    // 0.2.26：规则小切（只动工具输出里的噪声），默认开。
+    noiseCut: noiseCutSettings(config),
     summaryTail,
     remindAt,
     remindCooldownMs,
@@ -3116,7 +3465,7 @@ export async function foldSystemReminders(ctx, session, settings = {}) {
 }
 
 export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
-  const pressure = sessionPressure(ctx, session);
+  let pressure = sessionPressure(ctx, session);
   if (pressure === null) {
     noteAutoTrimStatus(session.id, { ok: false, reason: '读不到上下文窗口或压力，这一轮放弃' });
     ctx.logger?.warn?.('[context-compactor] 读不到 contextWindow/pressure，自动裁剪这一轮无法判断，跳过');
@@ -3132,7 +3481,64 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     return null;
   }
 
-  const inventory = buildInventory(session, ctx.tokenMeter);
+  let inventory = buildInventory(session, ctx.tokenMeter);
+  const callsIndex = toolCallsOf(session);
+  let protectedSeqs = protectedNodeSeqs(session, inventory, settings, callsIndex);
+  const itemSumBefore = inventory.items.reduce(
+    (sum, item) => sum + (Number.isFinite(item.tokens) && item.tokens > 0 ? item.tokens : 0),
+    0,
+  );
+  // 真实口径 / 估算口径的比值：小切释放的是估算 token，换算回真实压力才不虚报。
+  const realScale = pressure.totalTokens > 0 && itemSumBefore > 0 ? pressure.totalTokens / itemSumBefore : 1;
+
+  // 0.2.26：先做规则小切（不调模型）。压回线下就整轮不叫模型；
+  // 压不回也先把噪声切掉，模型摘要的输入更干净、改写量更小。
+  // 只动工具输出，她的原话、正文、备忘、记忆文件的读回都不碰。
+  //
+  // 压回线下的判断用「估算」而不是再读一次 contextPressure：那个数来自上一次请求的
+  // 投影快照（12-28 20:00 哨兵还显示 71.4%，真实已经 21%），刚切完读到的还是旧值。
+  if (settings.noiseCut?.enabled !== false) {
+    const noise = await applyNoiseCuts(ctx, root, session, inventory, settings, protectedSeqs);
+    if (noise.applied > 0) {
+      const estimatedTotal = Math.max(0, pressure.totalTokens - noise.released * realScale);
+      const afterRatio = pressure.contextWindow > 0 ? estimatedTotal / pressure.contextWindow : null;
+      inventory = buildInventory(session, ctx.tokenMeter);
+      protectedSeqs = protectedNodeSeqs(session, inventory, settings, callsIndex);
+      trace({
+        ev: 'noise-cut-after',
+        applied: noise.applied,
+        releasedEst: Math.round(noise.released),
+        realScale: Number(realScale.toFixed(3)),
+        estimatedRatio: afterRatio === null ? null : Number(afterRatio.toFixed(4)),
+      });
+      if (afterRatio !== null && afterRatio < settings.threshold) {
+        pressure = { totalTokens: estimatedTotal, contextWindow: pressure.contextWindow, ratio: afterRatio };
+        const reason = `规则小切 ${noise.applied} 条，释放约 ${formatInt(Math.round(noise.released * realScale))} tokens，压力估算 ${(afterRatio * 100).toFixed(1)}%，未调用模型`;
+        noteAutoTrimStatus(session.id, { ok: true, reason, ratio: afterRatio, summarySource: 'none' });
+        ctx.logger?.info?.(`[context-compactor] ${reason}`);
+        cooldowns.set(session.id, Date.now());
+        trace({ ev: 'noise-cut-only', applied: noise.applied, releasedEst: Math.round(noise.released), ratio: Number(afterRatio.toFixed(4)) });
+        return {
+          count: noise.applied,
+          removedTokens: Math.round(noise.released * realScale),
+          beforeTokens: Math.round(pressure.totalTokens + noise.released * realScale),
+          afterTokens: Math.round(estimatedTotal),
+          beforeNodes: inventory.items.length,
+          afterNodes: inventory.items.length,
+          cutId: noise.cutIds[0] ?? null,
+          rangeText: '规则小切',
+          intent: '自动：规则小切（噪声已切，压力估算回到线下，未调用模型）',
+          summary: '',
+          summarySource: 'none',
+          summaryMeta: null,
+          summaryMs: 0,
+          tailAnchorSeq: null,
+          pruned: { deleted: 0, freedBytes: 0 },
+          flushError: null,
+        };
+      }
+    }
+  }
 
   // 目标口径：要释放的量 = 当前压力 − 目标压力（contextWindow × target）。
   // 调用方没给 target（老调用点、手搓 settings）时退回旧的固定比例口径。
@@ -3223,7 +3629,7 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   } else {
     planRaw = planOnce(null);
   }
-  const plan = rescalePlan(planRaw, scale);
+  let plan = rescalePlan(planRaw, scale);
 
   if (plan === null) {
     const keepText = settings.keepHead > 0 ? `（要求保留开头 ${settings.keepHead} 条）` : '';
@@ -3233,6 +3639,29 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     noteAutoTrimStatus(session.id, { ok: false, reason, ratio: pressure.ratio });
     ctx.logger?.warn?.(`[context-compactor] pressure ${(pressure.ratio * 100).toFixed(1)}% over threshold, ${reason}`);
     return null;
+  }
+
+  // 0.2.26：计划撞上受保护节点（她的记忆/最近几轮/今天）就把终点往前收，
+  // 收不回来这一轮就不裁——护住她那部分比这一次压到 20% 重要。
+  if (protectedSeqs.size > 0) {
+    const clipped = clipPlanAgainstProtected(inventory, plan, protectedSeqs);
+    if (clipped.blocked === 'protected') {
+      const reason = '裁剪区间里全是受保护节点（记忆文件读回/最近几轮/今天尚未写日记），没动';
+      noteAutoTrimStatus(session.id, { ok: false, reason, ratio: pressure.ratio });
+      trace({ ev: 'trim-blocked-protected', startIdx: plan.startIdx, endIdx: plan.endIdx });
+      ctx.logger?.warn?.(`[context-compactor] ${reason}`);
+      return null;
+    }
+    if (clipped.clippedByProtected) {
+      trace({
+        ev: 'trim-protected-clip',
+        from: plan.endIdx,
+        to: clipped.endIdx,
+        savedNodes: plan.endIdx - clipped.endIdx,
+        releasedEst: Math.round(clipped.released),
+      });
+      plan = clipped;
+    }
   }
 
   // 严格不超上限的选项：overCap 时直接不动，把原因留给 context_inspect。
@@ -3591,6 +4020,7 @@ export function apply(ctx, config = {}) {
       : '';
     ctx.logger?.info?.(`context-compactor: 已注册 ${tools.map((tool) => tool.name).join(', ')}；shadow 目录 ${root}；官方自动压缩 ${takeover ? '已接管' : '未接管'}；自动裁剪 ${autoTrim.enabled ? `阈值 ${(autoTrim.threshold * 100).toFixed(1)}% → 目标 ${(autoTrim.target * 100).toFixed(1)}%${clampText}（单次上限 ${(autoTrim.releaseCap * 100).toFixed(1)}%，overCap ${autoTrim.overCapPolicy}；摘要 ${autoTrim.summary ? `模型（${autoTrim.summaryProvider && autoTrim.summaryModel ? `${autoTrim.summaryProvider}/${autoTrim.summaryModel}` : '跟随会话路由/便宜型号'}，超时 ${Math.round(autoTrim.summaryTimeoutMs / 1000)}s）` : '仅规则'}）` : '关闭'}；跨会话 ${crossSessionAccess}；保留 ${retention.maxPerSession > 0 ? `每会话 ${retention.maxPerSession} 份` : '份数不限'} / ${retention.maxAgeDays > 0 ? `${retention.maxAgeDays} 天` : '天数不限'} / ${retention.maxTotalBytes > 0 ? `${Math.round(retention.maxTotalBytes / 1024 / 1024)}MB` : '总量不限'}`);
     ctx.logger?.info?.(`context-compactor: 阈值提醒 ${autoTrim.remindAt > 0 ? `${(autoTrim.remindAt * 100).toFixed(1)}%（冷却 ${Math.round(autoTrim.remindCooldownMs / 60000)} 分钟）` : '关闭'}`);
+  ctx.logger?.info?.(`context-compactor: 规则小切（噪声卸载）${autoTrim.noiseCut?.enabled !== false ? `开启（≥${autoTrim.noiseCut.minChars} 字的大输出 / 重复读取 / 失败调用；保护最近 ${autoTrim.noiseCut.protectTurns} 轮与记忆文件；每轮最多 ${autoTrim.noiseCut.maxPerRound} 条）` : '关闭'}`);
   } catch {
     // 日志失败不影响工具注册。
   }

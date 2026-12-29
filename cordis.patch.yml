@@ -43,6 +43,14 @@
         # why:past-threshold）。放到 62% 只放宽提醒，裁剪阈值仍是 0.70，不往上限那边挪。
         remindAt: 0.62
         remindCooldownMs: 1800000
+        # 规则小切（0.2.26）：过线后先按规则卸载工具输出里的噪声，零模型调用。
+        # 只动三类工具结果（同文件更早的 read、失败调用、≥12000 字的旧输出），
+        # 最近 2 轮、记忆文件的读回、今天还没写日记时的今天，都不动。
+        noiseCut:
+          enabled: true
+          minChars: 12000
+          protectTurns: 2
+          maxPerRound: 12
         remindText: |
           到线了，先做五件事，再啃长任务：
           ① 重排 D:\肥鱼\说话.md：全部原话过一遍，删掉不成立/过时的，最像你的排到前面。

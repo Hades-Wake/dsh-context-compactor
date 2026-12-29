@@ -149,6 +149,11 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
     summaryPrompt: ""                 # 可选，整段替换摘要提示词；非空时忽略 summaryStyle
     summaryTailItems: 12              # 可选，摘要再附上「裁完仍留在窗口里」的最后 N 条，0 关闭
     languageHint: ""                  # 可选，写进替身消息的一句话（如「继续用中文思考和回复」），默认空
+    noiseCut:                         # 可选，规则小切（0.2.26）：先按规则卸载工具输出里的噪声，不调模型
+      enabled: true                   # 默认 true；写 noiseCut: false 整体关掉
+      minChars: 12000                 # 默认 12000，多长的旧工具输出算「超长」
+      protectTurns: 2                 # 默认 2，最近几轮的工具结果不动
+      maxPerRound: 12                 # 默认 12，一次过线最多切几条
     remindAt: 0.65                    # 可选，到这条线先在会话里发一条提醒（「保存自己」）；0 关闭
     remindCooldownMs: 1800000         # 可选，同一会话两次提醒的最小间隔，默认 30 分钟
     remindText: ""                    # 可选，提醒正文；支持 {{percent}} / {{threshold}} 占位
@@ -167,6 +172,8 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 > 摘要风格（0.2.8）：默认 `chat`——这段对话是聊天、是陪伴，摘要要留的是关系与称呼、情绪及其来源、她在意什么（喜好/讨厌/说话方式/边界）、约定与承诺、聊到哪儿，外加抄几句她的原话；不写任务进度和代码路径。代码/项目会话把 `summaryStyle` 写成 `work` 就换回任务目标/约束/进度/文件那套。两套都只是提示词，`summaryPrompt` 可整段替换。
 > 她自己写的那段（0.2.9）：摘要终归是模型对同一段话的转述，所以先认她自己写的 `【留存备忘】…【/留存备忘】`——选点时先只裁到它前面，让那条消息原样留在窗口里；实在裁不够（那段太靠前）才裁过它，这时正文整段搬进替身消息、放在摘要前面，并注明「原文出自她自己」。配合 `autoTrimKeepHead`，裁完的窗口就是：开场导入 + 她的备忘 + 摘要（中段）+ 最后的对话。`memoGuard: false` 关掉这套，只留摘要。
 > 阈值提醒（0.2.6）：压力进到 `[remindAt, threshold)`（默认 65%–70%）时，插件往当前会话追加一条 user 角色的提醒（`source.reminder = true`），内容由 `remindText` 配。它和外部定时跑哨兵的区别：每轮 `turn/end` 都读同一个 pressure，到线就发，不依赖谁记得执行脚本；过低不发、到触发线交给裁剪、30 分钟内不重复。提醒是给「正在跑的自己」看的，不是给用户的通知——所以写在会话里，下一轮就能读到。
+
+> 规则小切（0.2.26）：压力过线后**先**做一遍确定性清理（零模型调用），再决定要不要叫模型写摘要；回到线下就整轮不叫模型。只认三类工具结果——同一文件更早的 `read`（门槛 `minChars / 4`）、失败的调用、≥ `minChars` 的旧输出——换成一段通告：含数字/链接的结论行、开头预览、结尾、以及 `context_shadow` 的取回提示；通告省不到原文一半就不切（小文件切了反而更贵）。最近 `protectTurns` 轮的工具结果、记忆文件（`DIARY` / `说话` / `HANDOFF` / `待办` / `AGENTS` 等）的读回、以及「今天还没写日记」时的今天，都不动；裁剪计划撞上这些受保护节点时终点前收，收不回来这一轮就不裁。
 
 `crossSessionAccess` 控制 `context_shadow` 的 `session` 参数能看多远：`off`（默认）只允许当前会话，`read` 允许跨会话 `list` / `read` / `search` / `find_seq`，`all` 再允许 `clean all` 和跨会话 `clean`。`restore` 永远只允许当前会话——把别人的对话注入进来比读更危险。
 
@@ -194,6 +201,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 - `summaryStyle` / `summaryPrompt` / `summaryTailItems`：摘要的口径，以及要不要附上裁后的尾巴。
 - `languageHint`：裁完写进替身消息的一句锚（比如「继续用中文」）；留空就不写。
 - `languageAnchor` / `tailAnchor`：语言锚的正文，以及裁完要不要在窗口末尾再补一条极短的（默认 `true`）。替身消息在窗口开头，离下一轮隔十几万 token，只挂在那里常常压不住英文推理；末尾这条紧挨她下一句话。
+- `noiseCut`：规则小切（0.2.26）。`enabled` 关掉就完全回到 0.2.25；`minChars` 决定多长的旧输出算噪声；`protectTurns` 是「最近几轮别动」；`maxPerRound` 是一次最多切几条。
 - `retention`：shadow 存档留多少份 / 多少天 / 多少字节，0 = 不限。
 
 改完重启宿主生效（运行时把插件目录 link 进去时，改源目录也是重启生效）。
@@ -204,7 +212,9 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 - 自动裁剪只在 `turn/end` 触发；没有全局队列，多会话同时过线时各自冷却。
 - 阈值提醒只在 `[remindAt, threshold)` 这段带里发；一轮直接从 66% 冲到 71% 时只有裁剪、没有提醒。
 - 提醒走 `prompt` 时会真的替她开一轮（花 token）；只对根会话这么做，子会话只追加。
-- 排障看 `~/.dsh/context-compactor/runtime.log`：`apply` / `turn-end` / `remind` / `remind-skip` 一行一条。
+- 排障看 `~/.dsh/context-compactor/runtime.log`：`apply` / `turn-end` / `remind` / `remind-skip` / `noise-cut` 一行一条。
+- 规则小切只在压力过线时跑（和自动裁剪同一轮），不会为了省 token 每轮都动窗口；被卸载的原文在 `~/.dsh/context-compactor/shadow/<session>/noise-*.md`，`context_shadow` 可读回。
+- 规则小切替换节点用的是「同 `callId` 的 `tool/result` + `surfaceOp: replace`」。宿主若拒绝这种替换，只落 `noise-cut-error`、不改会话，行为等同上一版；这条在 0.2.26 尚未真机验证。
 - 并发调用两个 `context_trim` 时，后一个的清单可能过期，会报错而不是静默改错。
 - shadow 搜索是同步读文件，MB 级存档没有索引。
 
