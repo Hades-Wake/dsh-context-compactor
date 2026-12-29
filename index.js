@@ -1657,7 +1657,8 @@ function withTailContext(cutText, inventory, endIdx, tailItems) {
   const tail = [];
   for (let i = endIdx + 1; i < inventory.items.length && tail.length < limit; i += 1) {
     const item = inventory.items[i];
-    if (!item || item.kind === 'replacement') continue;
+    // 替身消息本身已写进摘要里（或就是这次的摘要），别再当尾巴喂一遍。
+    if (!item || item.isReplacement === true) continue;
     const text = messageText(eventMessage(inventory.events[i]));
     if (!text) continue;
     tail.push(`[${item.role}/${item.kind}] ${truncate(text, SUMMARY_TAIL_ITEM_CHARS)}`);
@@ -1713,6 +1714,11 @@ export async function summarizeWithModel(ctx, session, text, opts = {}) {
     let usage = null;
     let finish = null;
     let reasoningChars = 0;
+    let blockTextChars = 0;
+    let blockReasoningChars = 0;
+    // 官方 BlockAssembler 的口径：delta 累加；有的适配器（或代理层）只发 block-end
+    // 里的完整块、不发 delta，所以两种都要认，否则会拿到空正文。
+    const blocks = [];
     const stream = llm.stream({
       provider: target.provider,
       model: target.model,
@@ -1724,11 +1730,42 @@ export async function summarizeWithModel(ctx, session, text, opts = {}) {
       ...extra,
     });
     for await (const chunk of stream) {
-      if (chunk?.type === 'text-delta') out += chunk.text;
-      else if (chunk?.type === 'reasoning-delta') reasoningChars += String(chunk.text ?? '').length;
-      else if (chunk?.type === 'usage') usage = chunk.usage ?? usage;
-      else if (chunk?.type === 'finish') finish = chunk.reason ?? finish;
+      switch (chunk?.type) {
+        case 'text-delta':
+          out += String(chunk.text ?? '');
+          break;
+        case 'reasoning-delta':
+          reasoningChars += String(chunk.text ?? '').length;
+          break;
+        case 'block-end': {
+          const block = chunk?.block;
+          if (block && (block.type === 'text' || block.type === 'reasoning')) {
+            const text = String(block.text ?? '');
+            blocks.push({ index: Number.isFinite(chunk.index) ? chunk.index : blocks.length, type: block.type, text });
+            if (block.type === 'text') blockTextChars += text.length;
+            else blockReasoningChars += text.length;
+          }
+          break;
+        }
+        case 'usage':
+          usage = chunk.usage ?? usage;
+          break;
+        case 'finish':
+          finish = chunk.reason ?? finish;
+          break;
+        default:
+          break;
+      }
     }
+    // delta 一个字都没收到时，退回用完整块拼正文（并同步思考字数）。
+    if (out.trim().length === 0 && blockTextChars > 0) {
+      out = blocks
+        .filter((block) => block.type === 'text')
+        .sort((a, b) => a.index - b.index)
+        .map((block) => block.text)
+        .join('');
+    }
+    if (reasoningChars === 0 && blockReasoningChars > 0) reasoningChars = blockReasoningChars;
     if (finish && (finish.kind === 'error' || finish.kind === 'aborted')) {
       throw new Error(`模型摘要失败：${finish.failure?.message ?? finish.kind}`);
     }
@@ -1829,7 +1866,8 @@ async function performTrim(ctx, root, session, inventory, startIdx, endIdx, opts
           chars: opts.memo.text.trim().length,
         }
       : null;
-  const rangeText = `#${startIdx + 1}–#${endIdx + 1}（${count} 条，seq ${shadowedSeqs[0]}–${shadowedSeqs[shadowedSeqs.length - 1]}）`;
+  const rangeNote = typeof opts.protectedNote === 'string' ? opts.protectedNote : '';
+  const rangeText = `#${startIdx + 1}–#${endIdx + 1}（${count} 条，seq ${shadowedSeqs[0]}–${shadowedSeqs[shadowedSeqs.length - 1]}）${rangeNote}`;
 
   const cutId = cutIdNow();
   const createdAt = new Date().toISOString();
@@ -2320,9 +2358,10 @@ async function applyNoiseCuts(ctx, root, session, inventory, settings, protected
     if (noise.protectTurns > 0 && item.turn > maxTurn - noise.protectTurns) continue;
     const event = session.eventAt(item.seq);
     // 今天的日记还没写：今天进窗口的东西一律不卸载，那是她写日记的素材。
+    // 事件没有 time 时判不了日期——按「可能是今天」处理，宁可少切。
     if (!diaryDone) {
       const time = Number(event?.time);
-      if (Number.isFinite(time) && time >= todayStart) continue;
+      if (!Number.isFinite(time) || time >= todayStart) continue;
     }
     const source = event?.data?.message?.source;
     if (source && source.part === 'noise-offload') continue;
@@ -2855,6 +2894,14 @@ function buildTools(ctx, root, options = {}) {
   const languageAnchor = typeof options.languageAnchor === 'string' ? options.languageAnchor : LANGUAGE_ANCHOR_DEFAULT;
   const summaryTail = options.summaryTail;
   const crossSessionAccess = options.crossSessionAccess ?? 'off';
+  // 手动裁剪也要避开的几样：她自己写的留存备忘、记忆文件的读回。
+  const memoGuard = options.memoGuard !== false;
+  const memoMarker = typeof options.memoMarker === 'string' && options.memoMarker.trim()
+    ? options.memoMarker.trim()
+    : MEMO_MARKER_DEFAULT;
+  const memoMinChars = Number.isFinite(options.memoMinChars) && options.memoMinChars >= 0
+    ? options.memoMinChars
+    : MEMO_MIN_CHARS;
 
   const inspectTool = makeTool({
     name: 'context_inspect',
@@ -2918,6 +2965,7 @@ function buildTools(ctx, root, options = {}) {
         from_token: { type: 'integer', description: '起始累积 token（含，从 1 起）。' },
         to_token: { type: 'integer', description: '结束累积 token（含）。' },
         dry_run: { type: 'boolean', description: 'true（默认）只校验并报告，不改会话；false 才真正裁剪。' },
+        force: { type: 'boolean', description: '可选。默认会避开她的留存备忘 / 记忆文件读回 / 替身消息并把终点前收；只有你明确要连这些一起裁时才传 true。' },
         intent: { type: 'string', description: '可选。裁这段时你正在追的目标，会写进 shadow 头部和替身消息，给以后的自己留一句上下文。' },
         reason: { type: 'string', description: '可选，记进 shadow 存档的原因说明。' },
       },
@@ -2928,14 +2976,57 @@ function buildTools(ctx, root, options = {}) {
       const dryRun = args.dry_run !== false;
       const intent = typeof args.intent === 'string' ? args.intent.trim() : '';
       const inventory = buildInventory(session, ctx.tokenMeter);
-      const { startIdx, endIdx } = resolveRange(inventory, args);
+      const resolvedRange = resolveRange(inventory, args);
+      let startIdx = resolvedRange.startIdx;
+      let endIdx = resolvedRange.endIdx;
+      // 0.2.28：手动裁剪以前只做配对平衡，不管保护名单——一键就能把她的留存备忘、
+      // HANDOFF/说话/AGENTS 的读回裁进 shadow。现在和自动裁剪共用同一份名单：
+      // 默认把终点收到最近一个受保护节点之前；收不回来就拒绝（force:true 才能越过）。
+      let protectedNote = '';
+      const force = args.force === true;
+      if (!force) {
+        const guardSeqs = protectedNodeSeqs(session, inventory, { keepHead: 0 }, toolCallsOf(session));
+        if (memoGuard) {
+          try {
+            const memo = findMemo(inventory, memoMarker, { minChars: memoMinChars });
+            const memoSeq = memo ? inventory.items[memo.position]?.seq : null;
+            if (memoSeq !== undefined && memoSeq !== null) guardSeqs.add(memoSeq);
+          } catch {
+            // 认不出备忘不该拦住手动裁剪，其它保护照常。
+          }
+        }
+        let clipped = clipPlanAgainstProtected(inventory, { startIdx, endIdx }, guardSeqs);
+        // 起点正好压在受保护节点上（常见：上一刀留下的替身消息）：把起点往后挪到它之后，
+        // 而不是整段拒绝——她要裁的那段内容通常还在后面。
+        let skippedProtected = 0;
+        while (clipped.blocked === 'protected' && startIdx <= endIdx && guardSeqs.has(inventory.items[startIdx]?.seq)) {
+          startIdx += 1;
+          skippedProtected += 1;
+          clipped = clipPlanAgainstProtected(inventory, { startIdx, endIdx }, guardSeqs);
+        }
+        if (clipped.blocked === 'protected' || startIdx > endIdx) {
+          throw new Error(
+            'context_trim: 这段几乎全是受保护的节点（她的留存备忘 / 记忆文件读回 / 替身消息 / 开场），'
+            + '换一段；确实要连它们一起裁，传 force:true。',
+          );
+        }
+        if (skippedProtected > 0) {
+          protectedNote += `（起点后移到 #${startIdx + 1}，跳过 ${skippedProtected} 条受保护节点）`;
+        }
+        if (clipped.clippedByProtected) {
+          startIdx = clipped.startIdx;
+          endIdx = clipped.endIdx;
+          const at = inventory.items[clipped.protectedAt];
+          protectedNote += `（终点已收到 #${endIdx + 1}，避开 #${(clipped.protectedAt ?? 0) + 1} 的受保护节点：${at?.role ?? '?'}）`;
+        }
+      }
       const shadowedSeqs = shadowedSeqsOf(inventory, startIdx, endIdx);
       const removedTokens = removedTokensOf(inventory, startIdx, endIdx);
       const count = endIdx - startIdx + 1;
       const beforeTokens = inventory.totalTokens;
       const beforeNodes = inventory.items.length;
 
-      const rangeText = `#${startIdx + 1}–#${endIdx + 1}（${count} 条，seq ${shadowedSeqs[0]}–${shadowedSeqs[shadowedSeqs.length - 1]}）`;
+      const rangeText = `#${startIdx + 1}–#${endIdx + 1}（${count} 条，seq ${shadowedSeqs[0]}–${shadowedSeqs[shadowedSeqs.length - 1]}）${protectedNote}`;
       const replacementTokensEstimate = Math.ceil(160 / 4);
 
       if (dryRun) {
@@ -2945,6 +3036,7 @@ function buildTools(ctx, root, options = {}) {
           `  预计省下 : ${formatInt(removedTokens)} tokens（含替身消息约 ${replacementTokensEstimate}）`,
           `  前后估算 : ${formatInt(beforeTokens)} → ${formatInt(Math.max(0, beforeTokens - removedTokens + replacementTokensEstimate))}`,
           `  surface  : ${beforeNodes} → ${beforeNodes - count + 1} 条`,
+          protectedNote ? `  保护     : ${protectedNote.replace(/^（|）$/g, '')}` : '  保护     : 未撞上保护名单',
           '  边界检查 : 通过（工具调用配对平衡，第 1 条系统提示未触碰）',
           '  执行     : 传 dry_run: false',
         ].join('\n');
@@ -2954,6 +3046,7 @@ function buildTools(ctx, root, options = {}) {
 
       const result = await performTrim(ctx, root, session, inventory, startIdx, endIdx, {
         intent,
+        protectedNote,
         reason: typeof args.reason === 'string' ? args.reason : '',
         digest: digestEnabled,
         summarize: summaryEnabled,
@@ -3156,7 +3249,73 @@ function buildTools(ctx, root, options = {}) {
     },
   });
 
-  return [inspectTool, trimTool, shadowTool];
+  const summaryProbeTool = makeTool({
+    name: 'context_summary_probe',
+    description:
+      '只读自检：用当前会话最近的一段内容，真的调一次模型写摘要——不裁剪、不写会话、不写存档。' +
+      '用来在真机上确认「模型摘要能不能出正文」：看 ok、耗时、字数、走的 provider/model、失败原因和前 200 字。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        chars: { type: 'integer', description: '取最近多少字符的对话当输入，默认 6000，范围 500–20000。' },
+        style: { type: 'string', enum: ['chat', 'work'], description: '摘要风格，默认跟随配置。' },
+        timeout_ms: { type: 'integer', description: '超时毫秒，默认跟随配置（60s）。' },
+      },
+      required: [],
+    },
+    async execute(args, exec) {
+      const session = ensureSession(exec);
+      const want = Number.isFinite(args.chars) ? Math.min(20_000, Math.max(500, args.chars)) : 6_000;
+      const inventory = buildInventory(session, ctx.tokenMeter);
+      const lines = [];
+      let picked = 0;
+      for (let i = inventory.items.length - 1; i >= 0 && picked < want; i -= 1) {
+        // 第 1 条是系统提示，喂进去只会浪费输入。
+        if (i === 0) break;
+        const event = inventory.events[i];
+        const text = messageText(eventMessage(event));
+        if (!text) continue;
+        const item = inventory.items[i];
+        const one = `[${item.role}/${item.kind}] ${truncate(text, 1200)}`;
+        lines.push(one);
+        picked += one.length;
+      }
+      if (lines.length === 0) return '当前会话还没有可用的对话内容，没法试。';
+      const text = lines.reverse().join('\n\n').slice(-want);
+      const startedAt = Date.now();
+      const style = args.style === 'work' || args.style === 'chat' ? args.style : summaryStyle;
+      const result = await summarizeWithModel(ctx, session, text, {
+        timeoutMs: Number.isFinite(args.timeout_ms) ? args.timeout_ms : summaryTimeoutMs,
+        summaryStyle: style,
+        summaryPrompt,
+        summaryProvider,
+        summaryModel,
+      });
+      const ms = result.ms ?? Date.now() - startedAt;
+      if (result.ok !== true) {
+        return [
+          '摘要自检：失败（未裁剪、未写会话）。',
+          `  原因      : ${result.reason ?? '未知'}`,
+          `  耗时      : ${ms}ms`,
+          `  provider  : ${result.provider ?? '?'} / ${result.model ?? '?'}`,
+          `  输入      : ${formatInt(text.length)} 字符（最近 ${lines.length} 条）`,
+          '  说明      : 失败已是安全失败——真跑到这一步，插件会退回规则摘要并继续裁剪。',
+        ].join('\n');
+      }
+      trace({ ev: 'summary-probe', ok: true, ms, chars: result.text.length, model: result.model ?? null });
+      return [
+        '摘要自检：成功（未裁剪、未写会话）。',
+        `  耗时      : ${ms}ms`,
+        `  provider  : ${result.provider ?? '?'} / ${result.model ?? '?'}（路由来源 ${result.via ?? '?'}）`,
+        `  输入      : ${formatInt(text.length)} 字符（最近 ${lines.length} 条）`,
+        `  输出      : ${formatInt(result.text.length)} 字符${result.usage ? `；usage ${JSON.stringify(result.usage)}` : ''}`,
+        `  开头      : ${truncate(result.text.replace(/\s+/g, ' '), 200)}`,
+      ].join('\n');
+    },
+  });
+
+  return [inspectTool, trimTool, shadowTool, summaryProbeTool];
 }
 
 // ---------------------------------------------------------------------------
@@ -3279,6 +3438,10 @@ export function autoTrimSettings(config) {
     foldBatchMin: Number.isInteger(Number(config?.foldBatchMin)) && Number(config?.foldBatchMin) >= 0
       ? Math.min(Number(config?.foldBatchMin), 100)
       : FOLD_BATCH_MIN_DEFAULT,
+    // 0.2.28：这条以前只在代码里读、配置没接出来，写了也不生效。
+    foldMinRatio: Number.isFinite(Number(config?.foldMinRatio)) && Number(config?.foldMinRatio) >= 0
+      ? Number(config?.foldMinRatio)
+      : FOLD_MIN_RATIO_DEFAULT,
   };
 }
 
@@ -3919,6 +4082,9 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   if (settings.noiseCut?.enabled !== false) {
     const noise = await applyNoiseCuts(ctx, root, session, inventory, settings, protectedSeqs);
     if (noise.applied > 0) {
+      // 0.2.28：这两个数以前声明了没接，状态行永远看不到「先切了几条」。
+      noiseApplied = noise.applied;
+      noiseReleasedReal = noise.released * realScale;
       const estimatedTotal = Math.max(0, pressure.totalTokens - noise.released * realScale);
       const afterRatio = pressure.contextWindow > 0 ? estimatedTotal / pressure.contextWindow : null;
       inventory = buildInventory(session, ctx.tokenMeter);
@@ -4339,6 +4505,8 @@ export function apply(ctx, config = {}) {
         if (result.changed === 0) return resolved;
 
         rewriteState.rewrites += 1;
+        // 钩子里的 this 不是加载器条目，拿不到 entry 名时用这棵配置里第一个插件行的 id 顶替，
+        // 至少能看出改的是谁；再不行才写 unknown-entry。
         const entryName = (() => {
           try {
             const raw = this?.entry?.options?.name;
@@ -4346,7 +4514,8 @@ export function apply(ctx, config = {}) {
           } catch {
             // 读不到 entry 名不影响改写。
           }
-          return 'unknown-entry';
+          const first = rows.find((row) => typeof row?.id === 'string');
+          return first ? `rows:${first.id.slice(0, 120)}` : 'unknown-entry';
         })();
         appendRewriteReceipt(rewriteReceiptPath(), {
           at: new Date().toISOString(),
@@ -4448,8 +4617,19 @@ export function apply(ctx, config = {}) {
     languageAnchor: autoTrim.languageAnchor,
     summaryTail: autoTrim.summaryTail,
     crossSessionAccess,
+    memoGuard: autoTrim.memoGuard,
+    memoMarker: autoTrim.memoMarker,
+    memoMinChars: autoTrim.memoMinChars,
   });
-  for (const tool of tools) ctx.tools.register(tool);
+  // 0.2.28：一个工具注册失败不再连累另外两个——各自兜住、各记一条轨迹。
+  for (const tool of tools) {
+    try {
+      ctx.tools.register(tool);
+    } catch (error) {
+      trace({ ev: 'tool-register-fail', name: tool?.name ?? null, error: String(error?.message ?? error) });
+      ctx.logger?.warn?.(`[context-compactor] 工具 ${tool?.name ?? '?'} 注册失败：${error?.message ?? error}`);
+    }
+  }
   try {
     const clampText = autoTrim.targetClamped
       ? `（原 ${(autoTrim.targetClampFrom * 100).toFixed(1)}% 高于触发线 ${(autoTrim.threshold * 100).toFixed(1)}%，已夹取）`

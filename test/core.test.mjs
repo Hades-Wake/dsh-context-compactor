@@ -227,6 +227,50 @@ test('boundary refusal: system head, unbalanced tool pair, reversed range', asyn
   assert.deepEqual([...session.surface.nodes], nodesBefore);
 });
 
+test('手动裁剪默认不裁受保护节点：起点压在替身消息上就往后挪，force 才放行', async (t) => {
+  const harness = makeHarness(tempRoot(t));
+  const session = buildSession();
+  await invoke(harness, 'context_trim', { from_index: 6, to_index: 7, dry_run: false }, session);
+
+  // 上一刀留下的替身消息现在占住 #6；再裁同一段应该跳过它而不是整段拒绝。
+  const again = await invoke(harness, 'context_trim', { from_index: 6, to_index: 7, dry_run: false }, session);
+  assert.match(again, /裁剪完成/);
+  assert.match(again, /跳过 1 条受保护节点/);
+
+  // 只剩受保护节点可裁时才拒绝，并明确给出 force 这个逃生门。
+  await assert.rejects(
+    invoke(harness, 'context_trim', { from_index: 6, to_index: 6, dry_run: false }, session),
+    /受保护|force/,
+  );
+});
+
+test('context_summary_probe：真调一次模型但不改会话、不写存档', async (t) => {
+  const root = tempRoot(t);
+  const harness = makeHarness(root);
+  const session = buildSession();
+  const before = [...session.surface.nodes];
+  const calls = [];
+  harness.ctx.get = (key) => (key === 'llm' ? {
+    listProviders: () => [{ id: 'deepseek-account', models: [{ id: 'deepseek-flash' }] }],
+    stream: (options) => {
+      calls.push(options);
+      return (async function* () {
+        yield { type: 'text-delta', text: '自检：这段在聊三次提问。' };
+        yield { type: 'usage', usage: { inputTokens: 900, outputTokens: 20 } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      })();
+    },
+  } : undefined);
+
+  const report = await invoke(harness, 'context_summary_probe', { chars: 800 }, session);
+  assert.match(report, /摘要自检：成功/);
+  assert.match(report, /自检：这段在聊三次提问/);
+  assert.match(report, /deepseek-account \/ deepseek-flash/);
+  assert.equal(calls.length, 1);
+  assert.deepEqual([...session.surface.nodes], before);
+  assert.equal(fs.existsSync(path.join(root, session.id)), false);
+});
+
 test('dry_run changes nothing and writes no shadow', async (t) => {
   const root = tempRoot(t);
   const harness = makeHarness(root);

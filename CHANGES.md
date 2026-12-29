@@ -1,3 +1,43 @@
+# 0.2.28 摘要能不能出正文，先给一个能验的工具；手动裁剪不再绕过保护
+
+基线是 0.2.27。这一版没有新功能面，只有「把 0.2.27 审计出来的坑填上」+「把 0.2.24 修过的摘要路径真正验一次」。
+
+## 为什么真机验证不了模型摘要（先说清）
+
+`ctx.llm` 是宿主注入的服务，凭据在 `<DSH_HOME>/.credentials.yaml`，走的是内部网关，不是一个能拿 curl 直接打的 API key。所以「在宿主外面模拟一次摘要」这件事做不到：没有可用的 token，也没有同一个路由。
+
+能做到的是两件：
+
+1. **按官方实现把流形状补齐**（单测层面）——摘要不再手搓解析，改成跟 `dsh-compaction-basic/src/summarizer.ts` 同一口径（`BlockAssembler` 的 chunk 形状：`text-delta` / `reasoning-delta` / `block-end` / `usage` / `finish`），并且兼容「只发 block-end 不发 delta」的适配器。
+2. **在宿主内开一个只读自检**（真机层面）——新工具 `context_summary_probe`：真调一次模型写摘要，但不裁剪、不写会话、不写存档，返回 ok/耗时/字数/provider/usage/前 200 字。重启宿主后一条命令就能拿到真机证据，不必等压力到 70% 才试。
+
+12-28 19:57 那次失败的真因也一并说清：当时是 0.2.23，还没传 `reasoningEffort: 'off'`，思考把 `maxTokens` 吃光、正文 0 字，然后空分支里引用了未定义的 `finish` 才抛「finish is not defined」。0.2.24 已经修掉引用，0.2.28 把「为什么是空的」也修掉。
+
+## 修了什么
+
+- **摘要解析**：`block-end` 兜底（delta 一个字没收到时用完整块拼正文，按块序号还原顺序，思考块不混进正文）；`usage` 透传到结果里（日志能记 token）；`finish.kind` 为 `error` / `aborted` 时直接带出 `failure.message`；`max-tokens` 但已有正文时照用（截断的交接条也比没有强）。
+- **新工具 `context_summary_probe`**：参数 `chars`（默认 6000，夹在 500–20000）、`style`、`timeout_ms`；轨迹记 `summary-probe`。
+- **手动裁剪接保护名单**（最重的一条坑）：`context_trim` 以前只做配对平衡检查，一键就能把她的 `【留存备忘】`、记忆文件读回、上一刀的替身消息裁进 shadow。现在和自动裁剪共用 `protectedNodeSeqs`：终点撞上保护节点时前收到它之前，起点压在保护节点上时后移跳过（报告里写明跳了几条），整段几乎全是保护节点才拒绝，并给出 `force: true` 这个显式逃生门。**默认保护，force 只作逃生。**
+- **工具注册逐项兜底**：三个工具各自 `try/catch`，一个注册失败不再连累另外两个，失败记 `tool-register-fail`。
+- **`withTailContext` 死分支**：改用 `item.isReplacement` 判断，替身消息不会被当成「裁完还剩的对话」再喂给摘要。
+- **`noiseApplied` / `noiseReleasedReal` 赋值**：规则小切的实到条数和真实释放量不再恒为 0（状态行和日志之前一直在说谎）。
+- **`foldMinRatio` 暴露成配置**：默认 0.25，压力低于这条线就不折腾折叠；以前写死在代码里。
+- **改写回执 entry 兜底**：取不到 entry 时退回 `rows:<id>`，不再写 `undefined`。
+- **日记守卫缺 `time`**：保守按「今天」保护，不再因为读不到时间就放行。
+- **文档**：`autoTrimTargetRatio` 默认值统一回 0.20（README 第 3 条与 DETAIL 里残留的 0.35 是 0.2.4–0.2.6 的旧账），修掉 `aautoTrimTargetRatio` 笔误，补 `foldMinRatio` / `force` / `context_summary_probe` 说明。
+
+## 测试
+
+118 条（0.2.27 是 111）：
+
+- `summary.test.mjs` 9 条：空输出不抛 ReferenceError、只有思考时写明思考字数、默认 `reasoningEffort=off`、provider 不认 `off` 时剥掉重试、只发 `block-end` 时能拼出正文、`usage` 透传、`finish.error` 带原因、超时不拖住裁剪、`max-tokens` 有正文照用。
+- `core.test.mjs` 28 条：新增「手动裁剪默认不裁保护节点（起点后移、全保护则拒绝）」和「`context_summary_probe` 真调一次但会话与存档都不变」。
+
+## 尚未真机验证
+
+- `context_summary_probe` 本身只在单测里跑过，真机要重启宿主后调用一次才有证据。
+- 手动裁剪的起点后移逻辑会在报告里写「跳过 N 条受保护节点」，这条路径的单测用 fixture 覆盖，真机上还要看一次实际输出。
+
 # 0.2.27 退化守望：提醒 + 中文锚 + 只卸旧重复结果
 
 基线是 0.2.26。
@@ -1080,6 +1120,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 ```
 node --test test/core.test.mjs test/eng-debt.test.mjs test/target-pressure.test.mjs   # 41 pass
 ```
+
 
 
 

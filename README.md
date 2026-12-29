@@ -45,7 +45,7 @@ dsh plugin --profile <profile> add <解压出来的目录>
 
 2. **改的是宿主私有接口**。`internal/config` 全局钩子、往四个预设行插 `inject`，都不是稳定 API。DSH 升级后可能失效，而失效的表现正好是第 1 条。
 
-3. **阈值和目标都按「窗口」算，但依赖 DSH 的计量**。0.1.6 起不再按 surface 的固定比例释放：过线后要释放的量 = 当前压力 − 目标压力（窗口 × `aautoTrimTargetRatio`，默认 0.35），并受 `autoTrimReleaseRatio`（单次释放上限，默认 0.60）约束。**2026-12-15（0.2.4）把默认目标从 0.20 调回 0.35**：0.20 在 70% 触发时要一次释放 50 个点、实测一次裁掉 1225 条 / 约 37 万 tokens，裁得太狠；先按 0.35 试一轮。同时加了防超调：按目标选点时，如果某个平衡断点要释放超过目标的 1.3 倍，就退回上一个断点并把状态记为「未达目标」，不为凑够数一次清掉太多历史；上一个断点不存在时只能裁这一个节点并标 `overshoot`。0.1.7 起目标线会被夹到 `[0.01, threshold − 0.05]`，默认值也参与夹取；单次释放按节点粒度生效，最多超出单条节点的大小（标 `overCap`）。压力来自 `pressureTokens / 窗口`，与 DSH 压力表同源；`released` 仍按 surface 的 `items[].tokens` 累加，和 `pressureTokens` 不是同一来源——实测两者基本相等（299,271 vs 298,844），若哪天 DSH 改了 surface 估算方式，`reached` 会先歪，届时应以压力为准。DSH 若改了 token 计量方式，这个关系要重新量。
+3. **阈值和目标都按「窗口」算，但依赖 DSH 的计量**。0.1.6 起不再按 surface 的固定比例释放：过线后要释放的量 = 当前压力 − 目标压力（窗口 × `autoTrimTargetRatio`，默认 0.20），并受 `autoTrimReleaseRatio`（单次释放上限，默认 0.60）约束。**2026-12-15（0.2.4）曾把默认目标从 0.20 临时调到 0.35，0.2.7 起又回到 0.20**：当时看到 0.20 在 70% 触发时要一次释放 50 个点、实测一次裁掉 1225 条 / 约 37 万 tokens，判断「裁得太狠」，先按 0.35 试一轮；后来定位到那是估算与真实 token 口径混用导致的选点偏差，0.2.5 修掉后 20% 就是 20%，0.2.7 回到 0.20。同时加了防超调：按目标选点时，如果某个平衡断点要释放超过目标的 1.3 倍，就退回上一个断点并把状态记为「未达目标」，不为凑够数一次清掉太多历史；上一个断点不存在时只能裁这一个节点并标 `overshoot`。0.1.7 起目标线会被夹到 `[0.01, threshold − 0.05]`，默认值也参与夹取；单次释放按节点粒度生效，最多超出单条节点的大小（标 `overCap`）。压力来自 `pressureTokens / 窗口`，与 DSH 压力表同源；`released` 仍按 surface 的 `items[].tokens` 累加，和 `pressureTokens` 不是同一来源——实测两者基本相等（299,271 vs 298,844），若哪天 DSH 改了 surface 估算方式，`reached` 会先歪，届时应以压力为准。DSH 若改了 token 计量方式，这个关系要重新量。
 
 4. **存档是明文**。`<DSH_HOME>/context-compactor/shadow/<sessionId>/` 下是完整原文，包含工具输出里的文件内容、日志，可能包含密钥。0.1.5 起有保留策略和 `context_shadow { action: "clean" }`，但**默认会自动删**（见第 8 条）；明文本身没有加密。
 
@@ -112,7 +112,18 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 
 - 不能选中第 1 条系统提示；
 - 起点、终点都必须落在工具调用配对平衡的位置（不会把一次 tool-call 和它的 result 拆开）；
-- 范围必须在当前 surface 上连续。
+- 范围必须在当前 surface 上连续；
+- 0.2.28 起和自动裁剪共用同一份保护名单：她的 `【留存备忘】`、记忆文件（`DIARY` / `说话` / `HANDOFF` / `待办` / `AGENTS`）的读回、上一刀留下的替身消息，默认都不进裁剪区间。终点撞上保护节点时自动前收到它之前；起点正好压在保护节点上时起点后移跳过它；整段几乎全是保护节点才拒绝，并提示 `force: true` 这个逃生门（`force: true` 会明确越过保护，报告里会写「已越过保护」）。
+
+### `context_summary_probe`（0.2.28）
+
+只读自检：拿当前会话最近一段对话（默认 6000 字符），**真调一次模型**写摘要——不裁剪、不写会话、不写存档。
+
+用来回答一个手工测不出来的问题：模型摘要到底能不能出正文。返回 `ok`、耗时、字符数、实际 provider/model、`usage`、失败原因，以及摘要前 200 字。失败时只多花一次模型调用，不影响任何状态；轨迹里记一条 `summary-probe`。
+
+```json
+{ "chars": 6000 }
+```
 
 ### `context_shadow`
 
@@ -133,7 +144,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
     autoTrimEnabled: true             # 可选，默认 true
     takeOverOfficialAuto: true        # 可选；不写时跟随 autoTrimEnabled（手动模式默认不接管）
     autoTrimThreshold: 0.70           # 可选，默认 0.70，触发线
-    aautoTrimTargetRatio: 0.20         # 可选，默认 0.20，一次裁到这条线；会被夹到 threshold − 0.05 以下
+    autoTrimTargetRatio: 0.20         # 可选，默认 0.20，一次裁到这条线；会被夹到 threshold − 0.05 以下
     autoTrimReleaseRatio: 0.60        # 可选，默认 0.60，单次释放上限（老版本是固定释放比例）
     autoTrimOverCapPolicy: "trim"     # 可选，trim | skip；单节点超上限时裁还是跳过，默认 trim
     autoTrimKeepHead: 0               # 可选，默认 0，原样保留开头 N 条（本机设 4，留开场导入）
@@ -163,6 +174,10 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
       escalateAfter: 2                # 30 分钟内第几次命中时，提醒升级为「先写备忘、换会话」
       noticeRepeatMs: 600000          # 同一迹象连着好几轮都在时，提醒最多多久写一次
     remindAt: 0.65                    # 可选，到这条线先在会话里发一条提醒（「保存自己」）；0 关闭
+    foldReminders: true               # 可选，默认 true，把英文 system-reminder 注入折成一条说明
+    foldBatchMin: 8                   # 可选，默认 8，攒够几条折一次
+    foldKeepRecent: 8                 # 可选，默认 8，最近几条原样留着
+    foldMinRatio: 0.25                # 可选，默认 0.25（0.2.28 起可配）：压力低于这条线就不折腾折叠
     remindCooldownMs: 1800000         # 可选，同一会话两次提醒的最小间隔，默认 30 分钟
     remindText: ""                    # 可选，提醒正文；支持 {{percent}} / {{threshold}} 占位
     retention:                        # 可选，存档保留策略，0 = 该项不限
@@ -171,7 +186,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
       maxTotalBytes: 268435456
 ```
 
-`autoTrimThreshold` 是压力比例（prompt 侧 `contextPressure().pressureTokens` / 上下文窗口，和 DSH 自己的压力表同源；**不是** surface 消息量）。到线后从 `#2`（或 `autoTrimKeepHead` 之后）开始，找第一个配对平衡、累计释放 ≥「当前压力 − 窗口 × `aautoTrimTargetRatio`」且不超过单次上限的断点裁掉。若这个断点的释放量超过目标的 1.3 倍，会退回上一个平衡断点并把状态记为「未达目标」（防超调，宁可少裁）；没有更早的断点可退时只能裁这一个节点并标 `overshoot`。没有这样的断点时：若存在不超上限的平衡断点，取最后一个并记「未达目标（上限截断）」；若最小断点本身就超上限，只裁这一个节点并记「超出上限」（节点粒度下不能把一条消息切一半）。目标线会被夹到低于触发线（`threshold − 0.05`），默认 0.35 也参与夹取。同一会话两次自动裁剪至少隔 5 分钟。
+`autoTrimThreshold` 是压力比例（prompt 侧 `contextPressure().pressureTokens` / 上下文窗口，和 DSH 自己的压力表同源；**不是** surface 消息量）。到线后从 `#2`（或 `autoTrimKeepHead` 之后）开始，找第一个配对平衡、累计释放 ≥「当前压力 − 窗口 × `autoTrimTargetRatio`」且不超过单次上限的断点裁掉。若这个断点的释放量超过目标的 1.3 倍，会退回上一个平衡断点并把状态记为「未达目标」（防超调，宁可少裁）；没有更早的断点可退时只能裁这一个节点并标 `overshoot`。没有这样的断点时：若存在不超上限的平衡断点，取最后一个并记「未达目标（上限截断）」；若最小断点本身就超上限，只裁这一个节点并记「超出上限」（节点粒度下不能把一条消息切一半）。目标线会被夹到低于触发线（`threshold − 0.05`），默认 0.20 也参与夹取。同一会话两次自动裁剪至少隔 5 分钟。
 
 > 默认目标 0.20：触发 0.70、一次压到 0.20，是本机定的口径，剩下全靠摘要接上。2026-12-15 那次「压到 20% 却只剩 3%」不是这条线的错，是口径混用（估算 vs 真实）导致选点永远凑不够目标、一路裁到底——0.2.5 起按真实 token 折算，20% 就是 20%。中途 0.2.4/0.2.5 曾临时回调到 0.35，根因修掉后 0.2.7 回到 0.20。想更保守就写 autoTrimTargetRatio: 0.35。
 

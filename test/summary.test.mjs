@@ -74,3 +74,57 @@ test('模型摘要：provider 不认 off 时去掉参数重试一次', async () 
   assert.equal(calls[0].reasoningEffort, 'off');
   assert.equal('reasoningEffort' in calls[1], false);
 });
+
+test('模型摘要：适配器只发 block-end（不发 delta）时，用完整块拼正文', async () => {
+  const { ctx } = mockCtx(() => chunks([
+    { type: 'block-end', index: 1, block: { type: 'text', text: '第二段' } },
+    { type: 'block-end', index: 0, block: { type: 'text', text: '第一段' } },
+    { type: 'block-end', index: 2, block: { type: 'reasoning', text: '内部思考' } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]));
+  const result = await summarizeWithModel(ctx, session, '一段被裁掉的对话', {});
+  assert.equal(result.ok, true);
+  // 按块序号还原顺序，思考块不混进正文。
+  assert.equal(result.text, '第一段第二段');
+});
+
+test('模型摘要：usage 透传到结果里，供日志记 token', async () => {
+  const { ctx } = mockCtx(() => chunks([
+    { type: 'text-delta', text: '有正文' },
+    { type: 'usage', usage: { inputTokens: 1200, outputTokens: 88 } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]));
+  const result = await summarizeWithModel(ctx, session, '一段被裁掉的对话', {});
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.usage, { inputTokens: 1200, outputTokens: 88 });
+});
+
+test('模型摘要：finish.error 带出失败原因，不当成空摘要', async () => {
+  const { ctx } = mockCtx(() => chunks([
+    { type: 'finish', reason: { kind: 'error', failure: { message: 'upstream 529 overloaded' } } },
+  ]));
+  const result = await summarizeWithModel(ctx, session, '一段被裁掉的对话', {});
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /upstream 529 overloaded/);
+});
+
+test('模型摘要：迟迟不返回时按配置超时，不拖着裁剪', async () => {
+  const { ctx } = mockCtx(() => (async function* () {
+    await new Promise((resolve) => setTimeout(resolve, 5_000));
+    yield { type: 'text-delta', text: '来晚了' };
+  })());
+  const result = await summarizeWithModel(ctx, session, '一段被裁掉的对话', { timeoutMs: 80 });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /超时/);
+  assert.ok(result.ms < 2_000, `应该很快返回，实际 ${result.ms}ms`);
+});
+
+test('模型摘要：max-tokens 但已有正文时保留正文（截断也照用）', async () => {
+  const { ctx } = mockCtx(() => chunks([
+    { type: 'text-delta', text: '写到一半的交接条' },
+    { type: 'finish', reason: { kind: 'max-tokens' } },
+  ]));
+  const result = await summarizeWithModel(ctx, session, '一段被裁掉的对话', {});
+  assert.equal(result.ok, true);
+  assert.equal(result.text, '写到一半的交接条');
+});
