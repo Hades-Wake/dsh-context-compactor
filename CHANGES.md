@@ -1,3 +1,26 @@
+# 0.2.30 重构：拆开两个过长函数（行为不变，118 条仍全过）
+
+基线是 0.2.29。只搬代码，不改行为。
+
+## 拆了什么
+
+| 函数 | 拆前 | 拆后 | 办法 |
+|---|---|---|---|
+| `buildTools` | 316 行 | 154 行 | 四个工具的执行体各搬成一个顶层函数（`runInspectTool` / `runTrimTool` / `runShadowTool` / `runSummaryProbeTool`），依赖收进一个 `deps` 对象；`buildTools` 只剩 schema 和一句 `return runX(args, exec, deps)` |
+| `maybeAutoTrim` | 329 行 | 199 行 | ① 规则小切阶段 → `autoTrimNoisePhase`（57 行，自己负责「压回线下就整轮不叫模型」）；② 口径换算 + 备忘录窄/宽两次规划 → `planAutoTrimFor`（93 行） |
+
+搬移方式：按整块切片，函数体内一行未改；只在接缝处补 `return` / 解构，并把噪声阶段里那个早退对象包成 `{ early }`。逐行比对旧文件：**只有接缝新增，没有任何原始逻辑行丢失**（`let plan = rescalePlan(...)` 只是从主函数挪进 `planAutoTrimFor`）。
+
+## 为什么不做更多
+
+`runTrimTool`（119 行）和 `runShadowTool`（128 行）仍偏长，但再往里拆就得把「读参数 → 校验 → 报告」的线性流程切成更多小函数，接缝收益小于理解成本。`index.js` 总行数 4643 → 4729（多出来的是函数头、解构和注释），**这次的目的不是减行，是让改错时能一眼定位到阶段**。
+
+## 验证
+
+- 118 条测试全过（含 target-pressure、calibration、memo、noise、degradation、summary）。
+- 摘要回放脚本复跑：A 空正文仍报「max-tokens + 思考 15 字」，B/C 仍出正文，D 仍带上游原因——说明搬动没碰摘要路径。
+- 临时脚本（拆分用）已删，源目录干净。
+
 # 0.2.29 自检可以临时换型号，A/B 一次不用改配置
 
 基线是 0.2.28。
@@ -1130,6 +1153,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 ```
 node --test test/core.test.mjs test/eng-debt.test.mjs test/target-pressure.test.mjs   # 41 pass
 ```
+
 
 
 

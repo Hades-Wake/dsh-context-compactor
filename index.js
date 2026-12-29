@@ -2911,6 +2911,26 @@ function buildTools(ctx, root, options = {}) {
     ? options.memoMinChars
     : MEMO_MIN_CHARS;
 
+  const deps = {
+    ctx,
+    root,
+    retention,
+    digestEnabled,
+    summaryEnabled,
+    summaryTimeoutMs,
+    summaryProvider,
+    summaryModel,
+    summaryStyle,
+    summaryPrompt,
+    languageHint,
+    languageAnchor,
+    summaryTail,
+    crossSessionAccess,
+    memoGuard,
+    memoMarker,
+    memoMinChars,
+  };
+
   const inspectTool = makeTool({
     name: 'context_inspect',
     description:
@@ -2931,27 +2951,8 @@ function buildTools(ctx, root, options = {}) {
       },
       required: [],
     },
-    async execute(args, exec) {
-      const session = ensureSession(exec);
-      const lastTurns = args.last == null ? DEFAULT_LAST_TURNS : Number(args.last);
-      if (!Number.isInteger(lastTurns) || lastTurns < 0) throw new Error('context_inspect: last 必须是非负整数。');
-      const inventory = buildInventory(session, ctx.tokenMeter);
-      let shadowStat = null;
-      try {
-        const entries = listShadow(root, session.id);
-        shadowStat = {
-          count: entries.length,
-          bytes: entries.reduce((sum, entry) => sum + (entry.bytes || 0) + (entry.mdBytes || 0), 0),
-          retention,
-        };
-      } catch {
-        // 存档目录读不了不该让清单失败，只是不显示这一行。
-      }
-      return renderInventory(inventory, {
-        lastTurns,
-        includeSystem: args.include_system === true,
-        shadowStat,
-      });
+    execute(args, exec) {
+      return runInspectTool(args, exec, deps);
     },
   });
 
@@ -2979,7 +2980,98 @@ function buildTools(ctx, root, options = {}) {
       },
       required: [],
     },
-    async execute(args, exec) {
+    execute(args, exec) {
+      return runTrimTool(args, exec, deps);
+    },
+  });
+
+  const shadowTool = makeTool({
+    name: 'context_shadow',
+    description:
+      '查阅、搜索、恢复或清理 context_trim 留下的原文存档。action=list 列出当前会话的存档；' +
+      'action=search 按关键词在存档原文、intent、reason 里搜；action=find_seq 按事件 seq 找它在哪个存档；' +
+      'action=read 读一条的原文（超长会截断）；action=restore 把一条的原文作为一条 user 消息重新放回上下文末尾（会花 token，要传 confirm=true）；' +
+      'action=clean 按保留策略删旧存档（默认为空跑，传 confirm=true 才真删）。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'read', 'restore', 'search', 'find_seq', 'clean'],
+          description: 'list | read | restore | search | find_seq | clean',
+        },
+        id: { type: 'string', description: '存档 cut id（list 返回的 cutId，可只写前缀）。' },
+        query: { type: 'string', description: 'search 的关键词，大小写不敏感。' },
+        seq: { type: 'integer', description: 'find_seq 要查的事件 seq。' },
+        session: { type: 'string', description: '可选，指定别的会话 id；默认当前会话。' },
+        max_chars: { type: 'integer', description: `read/restore 的最大字符数，默认 ${DEFAULT_READ_CHARS}（restore 默认 ${DEFAULT_RESTORE_CHARS}）。` },
+        confirm: { type: 'boolean', description: 'restore / clean 必须显式传 true。' },
+        keep: { type: 'integer', description: 'clean 用：每个会话保留最近 N 份（默认取配置里的 retention.maxPerSession）。' },
+        older_than_days: { type: 'integer', description: 'clean 用：删掉超过 N 天的存档（默认取 retention.maxAgeDays）。' },
+        max_bytes: { type: 'integer', description: 'clean 用：所有会话的存档总量上限（默认取 retention.maxTotalBytes）。' },
+        all: { type: 'boolean', description: 'clean 用：true 时清理整个 shadow 根目录下所有会话，而不只是当前会话。' },
+      },
+      required: ['action'],
+    },
+    execute(args, exec) {
+      return runShadowTool(args, exec, deps);
+    },
+  });
+
+  const summaryProbeTool = makeTool({
+    name: 'context_summary_probe',
+    description:
+      '只读自检：用当前会话最近的一段内容，真的调一次模型写摘要——不裁剪、不写会话、不写存档。' +
+      '用来在真机上确认「模型摘要能不能出正文」：看 ok、耗时、字数、走的 provider/model、失败原因和前 200 字。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        chars: { type: 'integer', description: '取最近多少字符的对话当输入，默认 6000，范围 500–20000。' },
+        style: { type: 'string', enum: ['chat', 'work'], description: '摘要风格，默认跟随配置。' },
+        timeout_ms: { type: 'integer', description: '超时毫秒，默认跟随配置（60s）。' },
+        provider: { type: 'string', description: '临时指定 provider 试一次（不写配置），默认跟随配置/会话路由。' },
+        model: { type: 'string', description: '临时指定 model 试一次（不写配置），如 deepseek-chat / deepseek-flash。' },
+      },
+      required: [],
+    },
+    execute(args, exec) {
+      return runSummaryProbeTool(args, exec, deps);
+    },
+  });
+
+  return [inspectTool, trimTool, shadowTool, summaryProbeTool];
+}
+
+/** context_inspect 的执行体（0.2.29 重构：从 buildTools 搬出来，依赖走 deps）。 */
+async function runInspectTool(args, exec, deps) {
+  const { ctx, root, retention, digestEnabled, summaryEnabled, summaryTimeoutMs, summaryProvider, summaryModel, summaryStyle, summaryPrompt, languageHint, languageAnchor, summaryTail, crossSessionAccess, memoGuard, memoMarker, memoMinChars } = deps;
+      const session = ensureSession(exec);
+      const lastTurns = args.last == null ? DEFAULT_LAST_TURNS : Number(args.last);
+      if (!Number.isInteger(lastTurns) || lastTurns < 0) throw new Error('context_inspect: last 必须是非负整数。');
+      const inventory = buildInventory(session, ctx.tokenMeter);
+      let shadowStat = null;
+      try {
+        const entries = listShadow(root, session.id);
+        shadowStat = {
+          count: entries.length,
+          bytes: entries.reduce((sum, entry) => sum + (entry.bytes || 0) + (entry.mdBytes || 0), 0),
+          retention,
+        };
+      } catch {
+        // 存档目录读不了不该让清单失败，只是不显示这一行。
+      }
+      return renderInventory(inventory, {
+        lastTurns,
+        includeSystem: args.include_system === true,
+        shadowStat,
+      });
+}
+
+/** context_trim 的执行体（0.2.29 重构：从 buildTools 搬出来，依赖走 deps）。 */
+async function runTrimTool(args, exec, deps) {
+  const { ctx, root, retention, digestEnabled, summaryEnabled, summaryTimeoutMs, summaryProvider, summaryModel, summaryStyle, summaryPrompt, languageHint, languageAnchor, summaryTail, crossSessionAccess, memoGuard, memoMarker, memoMinChars } = deps;
       const session = ensureSession(exec);
       const dryRun = args.dry_run !== false;
       const intent = typeof args.intent === 'string' ? args.intent.trim() : '';
@@ -3096,39 +3188,11 @@ function buildTools(ctx, root, options = {}) {
         lines.push(`  注意      : 已裁剪但落盘失败：${result.flushError instanceof Error ? result.flushError.message : String(result.flushError)}`);
       }
       return lines.join('\n');
-    },
-  });
+}
 
-  const shadowTool = makeTool({
-    name: 'context_shadow',
-    description:
-      '查阅、搜索、恢复或清理 context_trim 留下的原文存档。action=list 列出当前会话的存档；' +
-      'action=search 按关键词在存档原文、intent、reason 里搜；action=find_seq 按事件 seq 找它在哪个存档；' +
-      'action=read 读一条的原文（超长会截断）；action=restore 把一条的原文作为一条 user 消息重新放回上下文末尾（会花 token，要传 confirm=true）；' +
-      'action=clean 按保留策略删旧存档（默认为空跑，传 confirm=true 才真删）。',
-    parameters: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['list', 'read', 'restore', 'search', 'find_seq', 'clean'],
-          description: 'list | read | restore | search | find_seq | clean',
-        },
-        id: { type: 'string', description: '存档 cut id（list 返回的 cutId，可只写前缀）。' },
-        query: { type: 'string', description: 'search 的关键词，大小写不敏感。' },
-        seq: { type: 'integer', description: 'find_seq 要查的事件 seq。' },
-        session: { type: 'string', description: '可选，指定别的会话 id；默认当前会话。' },
-        max_chars: { type: 'integer', description: `read/restore 的最大字符数，默认 ${DEFAULT_READ_CHARS}（restore 默认 ${DEFAULT_RESTORE_CHARS}）。` },
-        confirm: { type: 'boolean', description: 'restore / clean 必须显式传 true。' },
-        keep: { type: 'integer', description: 'clean 用：每个会话保留最近 N 份（默认取配置里的 retention.maxPerSession）。' },
-        older_than_days: { type: 'integer', description: 'clean 用：删掉超过 N 天的存档（默认取 retention.maxAgeDays）。' },
-        max_bytes: { type: 'integer', description: 'clean 用：所有会话的存档总量上限（默认取 retention.maxTotalBytes）。' },
-        all: { type: 'boolean', description: 'clean 用：true 时清理整个 shadow 根目录下所有会话，而不只是当前会话。' },
-      },
-      required: ['action'],
-    },
-    async execute(args, exec) {
+/** context_shadow 的执行体（0.2.29 重构：从 buildTools 搬出来，依赖走 deps）。 */
+async function runShadowTool(args, exec, deps) {
+  const { ctx, root, retention, digestEnabled, summaryEnabled, summaryTimeoutMs, summaryProvider, summaryModel, summaryStyle, summaryPrompt, languageHint, languageAnchor, summaryTail, crossSessionAccess, memoGuard, memoMarker, memoMinChars } = deps;
       const session = ensureSession(exec);
       const action = args.action;
       const sessionId = typeof args.session === 'string' && args.session.trim().length > 0 ? args.session.trim() : session.id;
@@ -3254,27 +3318,11 @@ function buildTools(ctx, root, options = {}) {
       }
 
       throw new Error(`context_shadow: 未知 action "${String(action)}"，只支持 list/read/restore/search/find_seq。`);
-    },
-  });
+}
 
-  const summaryProbeTool = makeTool({
-    name: 'context_summary_probe',
-    description:
-      '只读自检：用当前会话最近的一段内容，真的调一次模型写摘要——不裁剪、不写会话、不写存档。' +
-      '用来在真机上确认「模型摘要能不能出正文」：看 ok、耗时、字数、走的 provider/model、失败原因和前 200 字。',
-    parameters: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        chars: { type: 'integer', description: '取最近多少字符的对话当输入，默认 6000，范围 500–20000。' },
-        style: { type: 'string', enum: ['chat', 'work'], description: '摘要风格，默认跟随配置。' },
-        timeout_ms: { type: 'integer', description: '超时毫秒，默认跟随配置（60s）。' },
-        provider: { type: 'string', description: '临时指定 provider 试一次（不写配置），默认跟随配置/会话路由。' },
-        model: { type: 'string', description: '临时指定 model 试一次（不写配置），如 deepseek-chat / deepseek-flash。' },
-      },
-      required: [],
-    },
-    async execute(args, exec) {
+/** context_summary_probe 的执行体（0.2.29 重构：从 buildTools 搬出来，依赖走 deps）。 */
+async function runSummaryProbeTool(args, exec, deps) {
+  const { ctx, root, retention, digestEnabled, summaryEnabled, summaryTimeoutMs, summaryProvider, summaryModel, summaryStyle, summaryPrompt, languageHint, languageAnchor, summaryTail, crossSessionAccess, memoGuard, memoMarker, memoMinChars } = deps;
       const session = ensureSession(exec);
       const want = Number.isFinite(args.chars) ? Math.min(20_000, Math.max(500, args.chars)) : 6_000;
       const inventory = buildInventory(session, ctx.tokenMeter);
@@ -3322,10 +3370,6 @@ function buildTools(ctx, root, options = {}) {
         `  输出      : ${formatInt(result.text.length)} 字符${result.usage ? `；usage ${JSON.stringify(result.usage)}` : ''}`,
         `  开头      : ${truncate(result.text.replace(/\s+/g, ' '), 200)}`,
       ].join('\n');
-    },
-  });
-
-  return [inspectTool, trimTool, shadowTool, summaryProbeTool];
 }
 
 // ---------------------------------------------------------------------------
@@ -4081,150 +4125,20 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   // 真实口径 / 估算口径的比值：小切释放的是估算 token，换算回真实压力才不虚报。
   const realScale = pressure.totalTokens > 0 && itemSumBefore > 0 ? pressure.totalTokens / itemSumBefore : 1;
 
-  let noiseApplied = 0;
-  let noiseReleasedReal = 0;
-  // 0.2.26：先做规则小切（不调模型）。压回线下就整轮不叫模型；
-  // 压不回也先把噪声切掉，模型摘要的输入更干净、改写量更小。
-  // 只动工具输出，她的原话、正文、备忘、记忆文件的读回都不碰。
-  //
-  // 压回线下的判断用「估算」而不是再读一次 contextPressure：那个数来自上一次请求的
-  // 投影快照（12-28 20:00 哨兵还显示 71.4%，真实已经 21%），刚切完读到的还是旧值。
-  if (settings.noiseCut?.enabled !== false) {
-    const noise = await applyNoiseCuts(ctx, root, session, inventory, settings, protectedSeqs);
-    if (noise.applied > 0) {
-      // 0.2.28：这两个数以前声明了没接，状态行永远看不到「先切了几条」。
-      noiseApplied = noise.applied;
-      noiseReleasedReal = noise.released * realScale;
-      const estimatedTotal = Math.max(0, pressure.totalTokens - noise.released * realScale);
-      const afterRatio = pressure.contextWindow > 0 ? estimatedTotal / pressure.contextWindow : null;
-      inventory = buildInventory(session, ctx.tokenMeter);
-      protectedSeqs = protectedNodeSeqs(session, inventory, settings, callsIndex);
-      trace({
-        ev: 'noise-cut-after',
-        applied: noise.applied,
-        releasedEst: Math.round(noise.released),
-        realScale: Number(realScale.toFixed(3)),
-        estimatedRatio: afterRatio === null ? null : Number(afterRatio.toFixed(4)),
-      });
-      if (afterRatio !== null && afterRatio < settings.threshold) {
-        pressure = { totalTokens: estimatedTotal, contextWindow: pressure.contextWindow, ratio: afterRatio };
-        const reason = `规则小切 ${noise.applied} 条，释放约 ${formatInt(Math.round(noise.released * realScale))} tokens，压力估算 ${(afterRatio * 100).toFixed(1)}%，未调用模型（小切会改提示词前缀，下一次请求要重新预填，所以只切省得多的）`;
-        noteAutoTrimStatus(session.id, { ok: true, reason, ratio: afterRatio, summarySource: 'none' });
-        ctx.logger?.info?.(`[context-compactor] ${reason}`);
-        cooldowns.set(session.id, Date.now());
-        trace({ ev: 'noise-cut-only', applied: noise.applied, releasedEst: Math.round(noise.released), ratio: Number(afterRatio.toFixed(4)) });
-        return {
-          count: noise.applied,
-          removedTokens: Math.round(noise.released * realScale),
-          beforeTokens: Math.round(pressure.totalTokens + noise.released * realScale),
-          afterTokens: Math.round(estimatedTotal),
-          beforeNodes: inventory.items.length,
-          afterNodes: inventory.items.length,
-          cutId: noise.cutIds[0] ?? null,
-          rangeText: '规则小切',
-          intent: '自动：规则小切（噪声已切，压力估算回到线下，未调用模型）',
-          summary: '',
-          summarySource: 'none',
-          summaryMeta: null,
-          summaryMs: 0,
-          tailAnchorSeq: null,
-          pruned: { deleted: 0, freedBytes: 0 },
-          flushError: null,
-        };
-      }
-    }
-  }
-
-  // 目标口径：要释放的量 = 当前压力 − 目标压力（contextWindow × target）。
-  // 调用方没给 target（老调用点、手搓 settings）时退回旧的固定比例口径。
-  const targetRatio = Number.isFinite(settings.target) ? settings.target : null;
-  const capRatio = Number.isFinite(settings.releaseCap) ? settings.releaseCap : AUTO_RELEASE_CAP_DEFAULT;
-  // 上限统一按窗口算：选点、状态行、日志都用这一个绝对值。
-  const capTokens = capRatio * pressure.contextWindow;
-  const wantTokens =
-    targetRatio === null ? null : Math.max(0, pressure.totalTokens - targetRatio * pressure.contextWindow);
-
-  // 口径换算（2026-12-15，0.2.5）：
-  // pressure.totalTokens 是真实用量（input + cacheRead），而 planAutoTrim 累加的是
-  // items[].tokens（tokenMeter 的节点估算价）。中文 + JSON 工具结果会被估得便宜，
-  // 本机 12-15 那次实测低估约 1.9 倍：要释放 532k，1225 条整段只估出 374k，
-  // 于是「永远凑不够目标」一路裁到底，历史全没，真实压力从 70.7% 掉到 6.7%。
-  // 所以先按 scale 把目标/上限折算成估算口径再选断点，选完再换算回真实口径报状态。
-  const itemSum = inventory.items.reduce(
-    (sum, item) => sum + (Number.isFinite(item.tokens) && item.tokens > 0 ? item.tokens : 0),
-    0,
+  const noisePhase = await autoTrimNoisePhase(
+    ctx, root, session, settings, cooldowns, pressure, inventory, protectedSeqs, callsIndex, realScale,
   );
-  const scale =
-    pressure.totalTokens > 0 && itemSum > 0 && Number.isFinite(pressure.totalTokens)
-      ? pressure.totalTokens / itemSum
-      : 1;
-  const wantEst = wantTokens === null ? null : wantTokens / scale;
-  const capEst = Math.max(1, capTokens / scale);
+  if (noisePhase.early) return noisePhase.early;
+  inventory = noisePhase.inventory;
+  protectedSeqs = noisePhase.protectedSeqs;
+  pressure = noisePhase.pressure;
+  const { noiseApplied, noiseReleasedReal } = noisePhase;
 
-  const planOnce = (stopAt) =>
-    wantEst === null
-      ? planAutoTrim(inventory, AUTO_RELEASE_RATIO, {
-          keepHead: settings.keepHead,
-          maxReleaseRatio: capRatio,
-          capTokens: capEst,
-          allowPartial: true,
-          stopAt,
-        })
-      : planAutoTrim(inventory, 0, {
-          keepHead: settings.keepHead,
-          targetTokens: wantEst,
-          maxReleaseRatio: capRatio,
-          capTokens: capEst,
-          allowPartial: true,
-          stopAt,
-        });
-
-  // 她自己写的备忘录（0.2.9）：先只裁到它前面，让它原样留在窗口里；
-  // 那样裁不够量时（它太靠前），才允许裁过它——但那段原文会整段搬进替身消息，
-  // 窗口里看到的仍是她自己写的字，不是模型转述。
-  const memo = settings.memoGuard
-    ? findMemo(inventory, settings.memoMarker, { minChars: settings.memoMinChars })
-    : null;
-  if (settings.memoGuard) {
-    // 认没认出她那份、认的是哪种写法，直接落轨迹：以后调宽窄不用猜。
-    trace({
-      ev: memo ? 'memo-found' : 'memo-missing',
-      turn: memo?.turn ?? null,
-      pos: memo?.position ?? null,
-      chars: memo?.chars ?? null,
-      head: memo?.head ?? null,
-      loose: memo?.loose ?? null,
-    });
-  }
-  const memoPos = memo && memo.position > settings.keepHead + 1 ? memo.position : null;
-  let memoCarry = null;
-  let planRaw;
-  if (memoPos !== null && wantEst !== null) {
-    const narrow = planOnce(memoPos);
-    // 0.2.17：把两条规划的实际释放量写进轨迹，排「怎么只裁了 43%」时不用再解会话日志。
-    const wide = narrow === null || narrow.released < Math.max(wantEst - 1, 1) ? planOnce(null) : null;
-    trace({
-      ev: 'auto-trim-plan',
-      memoPos,
-      memoTurn: memo?.turn ?? null,
-      wantEst: Math.round(wantEst),
-      narrowIdx: narrow?.endIdx ?? null,
-      narrowReleased: Math.round(narrow?.released ?? 0),
-      wideIdx: wide?.endIdx ?? null,
-      wideReleased: Math.round(wide?.released ?? 0),
-    });
-    const enough = narrow !== null && narrow.released >= Math.max(wantEst * 0.5, 1);
-    if (enough) {
-      planRaw = narrow;
-    } else {
-      planRaw = planOnce(null);
-      // 只有真裁过了她那段，才需要把原文搬过来；停在她前面就不必重复。
-      if (planRaw !== null && planRaw.endIdx >= memoPos) memoCarry = memo;
-    }
-  } else {
-    planRaw = planOnce(null);
-  }
-  let plan = rescalePlan(planRaw, scale);
+  const planned = planAutoTrimFor(
+    ctx, session, inventory, settings, pressure, noiseApplied, noiseReleasedReal,
+  );
+  const { plan: planAfterProtected, memo, memoPos, memoCarry, capRatio, capTokens, scale, wantTokens } = planned;
+  let plan = planAfterProtected;
 
   if (plan === null) {
     const keepText = settings.keepHead > 0 ? `（要求保留开头 ${settings.keepHead} 条）` : '';
@@ -4383,6 +4297,167 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   });
   return result;
 }
+
+/**
+ * 0.2.29 重构：从 maybeAutoTrim 里搬出来的「规则小切」阶段（零模型调用）。
+ * 压回线下就返回 early（整轮不叫模型），压不回就带着切后的清单继续往下走。
+ */
+async function autoTrimNoisePhase(ctx, root, session, settings, cooldowns, pressure, inventory, protectedSeqs, callsIndex, realScale) {
+  let noiseApplied = 0;
+  let noiseReleasedReal = 0;
+  // 0.2.26：先做规则小切（不调模型）。压回线下就整轮不叫模型；
+  // 压不回也先把噪声切掉，模型摘要的输入更干净、改写量更小。
+  // 只动工具输出，她的原话、正文、备忘、记忆文件的读回都不碰。
+  //
+  // 压回线下的判断用「估算」而不是再读一次 contextPressure：那个数来自上一次请求的
+  // 投影快照（12-28 20:00 哨兵还显示 71.4%，真实已经 21%），刚切完读到的还是旧值。
+  if (settings.noiseCut?.enabled !== false) {
+    const noise = await applyNoiseCuts(ctx, root, session, inventory, settings, protectedSeqs);
+    if (noise.applied > 0) {
+      // 0.2.28：这两个数以前声明了没接，状态行永远看不到「先切了几条」。
+      noiseApplied = noise.applied;
+      noiseReleasedReal = noise.released * realScale;
+      const estimatedTotal = Math.max(0, pressure.totalTokens - noise.released * realScale);
+      const afterRatio = pressure.contextWindow > 0 ? estimatedTotal / pressure.contextWindow : null;
+      inventory = buildInventory(session, ctx.tokenMeter);
+      protectedSeqs = protectedNodeSeqs(session, inventory, settings, callsIndex);
+      trace({
+        ev: 'noise-cut-after',
+        applied: noise.applied,
+        releasedEst: Math.round(noise.released),
+        realScale: Number(realScale.toFixed(3)),
+        estimatedRatio: afterRatio === null ? null : Number(afterRatio.toFixed(4)),
+      });
+      if (afterRatio !== null && afterRatio < settings.threshold) {
+        pressure = { totalTokens: estimatedTotal, contextWindow: pressure.contextWindow, ratio: afterRatio };
+        const reason = `规则小切 ${noise.applied} 条，释放约 ${formatInt(Math.round(noise.released * realScale))} tokens，压力估算 ${(afterRatio * 100).toFixed(1)}%，未调用模型（小切会改提示词前缀，下一次请求要重新预填，所以只切省得多的）`;
+        noteAutoTrimStatus(session.id, { ok: true, reason, ratio: afterRatio, summarySource: 'none' });
+        ctx.logger?.info?.(`[context-compactor] ${reason}`);
+        cooldowns.set(session.id, Date.now());
+        trace({ ev: 'noise-cut-only', applied: noise.applied, releasedEst: Math.round(noise.released), ratio: Number(afterRatio.toFixed(4)) });
+        return { early: {
+          count: noise.applied,
+          removedTokens: Math.round(noise.released * realScale),
+          beforeTokens: Math.round(pressure.totalTokens + noise.released * realScale),
+          afterTokens: Math.round(estimatedTotal),
+          beforeNodes: inventory.items.length,
+          afterNodes: inventory.items.length,
+          cutId: noise.cutIds[0] ?? null,
+          rangeText: '规则小切',
+          intent: '自动：规则小切（噪声已切，压力估算回到线下，未调用模型）',
+          summary: '',
+          summarySource: 'none',
+          summaryMeta: null,
+          summaryMs: 0,
+          tailAnchorSeq: null,
+          pruned: { deleted: 0, freedBytes: 0 },
+          flushError: null,
+        }};
+      }
+    }
+  }
+
+  return { inventory, protectedSeqs, pressure, noiseApplied, noiseReleasedReal, early: null };
+}
+
+/**
+ * 0.2.29 重构：从 maybeAutoTrim 搬出来的「选点」阶段。
+ * 负责口径换算、备忘录窄/宽两次规划；给不出目标时 reached=false，仍返回可用断点。
+ */
+function planAutoTrimFor(ctx, session, inventory, settings, pressure, noiseApplied, noiseReleasedReal) {
+  // 目标口径：要释放的量 = 当前压力 − 目标压力（contextWindow × target）。
+  // 调用方没给 target（老调用点、手搓 settings）时退回旧的固定比例口径。
+  const targetRatio = Number.isFinite(settings.target) ? settings.target : null;
+  const capRatio = Number.isFinite(settings.releaseCap) ? settings.releaseCap : AUTO_RELEASE_CAP_DEFAULT;
+  // 上限统一按窗口算：选点、状态行、日志都用这一个绝对值。
+  const capTokens = capRatio * pressure.contextWindow;
+  const wantTokens =
+    targetRatio === null ? null : Math.max(0, pressure.totalTokens - targetRatio * pressure.contextWindow);
+
+  // 口径换算（2026-12-15，0.2.5）：
+  // pressure.totalTokens 是真实用量（input + cacheRead），而 planAutoTrim 累加的是
+  // items[].tokens（tokenMeter 的节点估算价）。中文 + JSON 工具结果会被估得便宜，
+  // 本机 12-15 那次实测低估约 1.9 倍：要释放 532k，1225 条整段只估出 374k，
+  // 于是「永远凑不够目标」一路裁到底，历史全没，真实压力从 70.7% 掉到 6.7%。
+  // 所以先按 scale 把目标/上限折算成估算口径再选断点，选完再换算回真实口径报状态。
+  const itemSum = inventory.items.reduce(
+    (sum, item) => sum + (Number.isFinite(item.tokens) && item.tokens > 0 ? item.tokens : 0),
+    0,
+  );
+  const scale =
+    pressure.totalTokens > 0 && itemSum > 0 && Number.isFinite(pressure.totalTokens)
+      ? pressure.totalTokens / itemSum
+      : 1;
+  const wantEst = wantTokens === null ? null : wantTokens / scale;
+  const capEst = Math.max(1, capTokens / scale);
+
+  const planOnce = (stopAt) =>
+    wantEst === null
+      ? planAutoTrim(inventory, AUTO_RELEASE_RATIO, {
+          keepHead: settings.keepHead,
+          maxReleaseRatio: capRatio,
+          capTokens: capEst,
+          allowPartial: true,
+          stopAt,
+        })
+      : planAutoTrim(inventory, 0, {
+          keepHead: settings.keepHead,
+          targetTokens: wantEst,
+          maxReleaseRatio: capRatio,
+          capTokens: capEst,
+          allowPartial: true,
+          stopAt,
+        });
+
+  // 她自己写的备忘录（0.2.9）：先只裁到它前面，让它原样留在窗口里；
+  // 那样裁不够量时（它太靠前），才允许裁过它——但那段原文会整段搬进替身消息，
+  // 窗口里看到的仍是她自己写的字，不是模型转述。
+  const memo = settings.memoGuard
+    ? findMemo(inventory, settings.memoMarker, { minChars: settings.memoMinChars })
+    : null;
+  if (settings.memoGuard) {
+    // 认没认出她那份、认的是哪种写法，直接落轨迹：以后调宽窄不用猜。
+    trace({
+      ev: memo ? 'memo-found' : 'memo-missing',
+      turn: memo?.turn ?? null,
+      pos: memo?.position ?? null,
+      chars: memo?.chars ?? null,
+      head: memo?.head ?? null,
+      loose: memo?.loose ?? null,
+    });
+  }
+  const memoPos = memo && memo.position > settings.keepHead + 1 ? memo.position : null;
+  let memoCarry = null;
+  let planRaw;
+  if (memoPos !== null && wantEst !== null) {
+    const narrow = planOnce(memoPos);
+    // 0.2.17：把两条规划的实际释放量写进轨迹，排「怎么只裁了 43%」时不用再解会话日志。
+    const wide = narrow === null || narrow.released < Math.max(wantEst - 1, 1) ? planOnce(null) : null;
+    trace({
+      ev: 'auto-trim-plan',
+      memoPos,
+      memoTurn: memo?.turn ?? null,
+      wantEst: Math.round(wantEst),
+      narrowIdx: narrow?.endIdx ?? null,
+      narrowReleased: Math.round(narrow?.released ?? 0),
+      wideIdx: wide?.endIdx ?? null,
+      wideReleased: Math.round(wide?.released ?? 0),
+    });
+    const enough = narrow !== null && narrow.released >= Math.max(wantEst * 0.5, 1);
+    if (enough) {
+      planRaw = narrow;
+    } else {
+      planRaw = planOnce(null);
+      // 只有真裁过了她那段，才需要把原文搬过来；停在她前面就不必重复。
+      if (planRaw !== null && planRaw.endIdx >= memoPos) memoCarry = memo;
+    }
+  } else {
+    planRaw = planOnce(null);
+  }
+  const plan = rescalePlan(planRaw, scale);
+  return { plan, memo, memoPos, memoCarry, capRatio, capTokens, scale, wantTokens };
+}
+
 
 // ---------------------------------------------------------------------------
 // 插件入口
