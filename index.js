@@ -2123,7 +2123,13 @@ function toolCallsOf(session) {
       } catch {
         args = {};
       }
-      byId.set(block.id, { name: typeof block.name === 'string' ? block.name : 'tool', args, seq: event.seq });
+      byId.set(block.id, {
+        name: typeof block.name === 'string' ? block.name : 'tool',
+        args,
+        // 原样的参数串：和 turnMessagesOf 里拿到的 block.arguments 同口径，签名才对得上。
+        argText: typeof block.arguments === 'string' ? block.arguments : '',
+        seq: event.seq,
+      });
     }
   }
   return byId;
@@ -2296,7 +2302,7 @@ async function applyNoiseCuts(ctx, root, session, inventory, settings, protected
   const noise = settings.noiseCut ?? noiseCutSettings({});
   const items = inventory.items;
   if (items.length === 0) return { applied: 0, released: 0, cutIds: [] };
-  const maxTurn = items[items.length - 1].turn ?? 0;
+  const maxTurn = items.reduce((m, it) => Math.max(m, it.turn ?? 0), 0);
   const lastIndexByPath = new Map();
   for (const item of items) {
     if (item.role !== 'tool') continue;
@@ -2409,6 +2415,402 @@ export function clipPlanAgainstProtected(inventory, plan, protectedSeqs) {
   const released = removedTokensOf(inventory, plan.startIdx, endIdx);
   if (!(released > 0)) return { ...plan, blocked: 'protected', released: 0 };
   return { ...plan, endIdx, released, clippedByProtected: true, protectedAt: firstProtected };
+}
+
+// ---------------------------------------------------------------------------
+// 0.2.27 退化守望：把 dsh-repeat-guard 的「复读/重复动作」和 dsh-thinking-guard
+// 的「思考复读 / 极短句轮换」两套判据搬进来，做到一件事：
+//   **退化刚发生时，提醒人，并把近处的重复按下去一点**（不重写她的历史）。
+//
+// 为什么搬进来而不是继续用那两个插件：
+//   · dsh-repeat-guard 0.3.3 的 peerDependencies 只到 dsh-agent <0.3.0，本机是 0.3.0-rc.1，
+//     它也没在任何日志里留下「已加载」；它的核心是 llm/stream 里掐流，宿主一变就没法保。
+//   · dsh-thinking-guard 还活着（今天 10:05 还在 sweep），但它的动作是**整个节点折叠**，
+//     默认不区分「有没有可见正文」，对陪伴会话偏重；这里只借它的判据，动作改成
+//     「提醒 + 中文锚 + 旧重复结果卸载」，折叠仍留在它那边。
+//
+// 三把尺子（都能单独关）：
+//   1. statement loop：尾部窗口里同一短单元重复 ≥ minRepeats 句且占句数 ≥ minShare；
+//   2. 极短句轮换：极短段占比 ≥ shortShareMin 且 top5 段合计占比 ≥ topUnitShareMin；
+//   3. 碎片复读：独占一行的空话短句（「好。」「执行。」…）连续 ≥ fragmentThreshold 次；
+//   4. 重复动作：同一轮里同一工具、同一参数连续 ≥ toolRepeat 次。
+// ---------------------------------------------------------------------------
+const DEGRADE_FRAGMENT_DEFAULTS = [
+  '好。', '好的。', '好嘞。', '对。', '对的。', '是。', '是的。', '行。', '嗯。', '可以。',
+  '明白。', '收到。', '了解。', '执行。', '继续。', '确认。', '完成。', '搞定。', '写。', '查。',
+  '看。', '查询。', '做。', 'ok.', 'okay.', 'sure.', 'alright.', 'right.', 'yes.', 'done.',
+  'got it.', 'let me go.', 'let me do it.', 'check it.',
+];
+
+export function degradationSettings(config) {
+  const raw = config?.degradationGuard && typeof config.degradationGuard === 'object' ? config.degradationGuard : {};
+  const num = (value, fallback, min = 0) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= min ? n : fallback;
+  };
+  const int = (value, fallback, min = 1) => {
+    const n = Number(value);
+    return Number.isInteger(n) && n >= min ? n : fallback;
+  };
+  const rawFragments = Array.isArray(raw.fragments) ? raw.fragments : DEGRADE_FRAGMENT_DEFAULTS;
+  return {
+    enabled: raw.enabled !== false && config?.degradationGuard !== false,
+    minChars: int(raw.minChars, 400, 1),
+    minRepeats: int(raw.minRepeats, 25, 3),
+    minShare: num(raw.minShare, 0.20),
+    maxUnit: int(raw.maxUnit, 30, 4),
+    tailChars: int(raw.tailChars, 4_000, 500),
+    rotation: raw.rotation !== false,
+    shortShareMin: num(raw.shortShareMin, 0.35),
+    topUnitShareMin: num(raw.topUnitShareMin, 0.50),
+    fragments: new Set(rawFragments.map((item) => String(item).toLowerCase())),
+    fragmentThreshold: int(raw.fragmentThreshold, 2, 1),
+    inlineRepeat: raw.inlineRepeat === true,
+    toolRepeat: int(raw.toolRepeat, 2, 2),
+    toolProtectTurns: int(raw.toolProtectTurns, 2, 0),
+    notify: raw.notify !== false,
+    escalateAfter: int(raw.escalateAfter, 2, 1),
+    escalateWindowMs: int(raw.escalateWindowMs, 30 * 60_000, 1_000),
+  };
+}
+
+/** 按句切：英文句点只在「点+空白」处切，避免把 store.py 切碎。 */
+const DEGRADE_SPLIT = /[。！？!?\n]+|\.\s+/;
+const DEGRADE_MEANINGFUL = /[A-Za-z0-9\u4e00-\u9fff]/;
+const DEGRADE_CODE_FENCE = /```[\s\S]*?```/g;
+
+function degradeParts(text, tailChars) {
+  const tail = text.length > tailChars ? text.slice(-tailChars) : text;
+  return tail.split(DEGRADE_SPLIT).map((part) => part.trim()).filter((part) => part.length > 0);
+}
+
+function degradeWordCount(text) {
+  return String(text).toLowerCase().replace(/\d+/g, '#').replace(/[^a-z#\s]/g, ' ').trim().split(/\s+/).filter(Boolean).length;
+}
+
+/**
+ * 纯判据：这段思考看起来有没有退化。返回命中列表（可能不止一条）。
+ * 与两个插件的判据同口径，只是返回值统一成 {via, unit, count, share, chars}。
+ */
+export function degenerateSignals(text, cfg) {
+  if (typeof text !== 'string' || text.length < cfg.minChars) return [];
+  const out = [];
+  const parts = degradeParts(text, cfg.tailChars);
+
+  // 1) statement loop
+  if (parts.length >= cfg.minRepeats) {
+    const counts = new Map();
+    for (const part of parts) {
+      if (!DEGRADE_MEANINGFUL.test(part) || part.length > cfg.maxUnit) continue;
+      counts.set(part, (counts.get(part) ?? 0) + 1);
+    }
+    let best = null;
+    for (const [unit, count] of counts) {
+      if (best === null || count > best.count) best = { unit, count };
+    }
+    if (best !== null) {
+      const share = best.count / parts.length;
+      if (best.count >= cfg.minRepeats && share >= cfg.minShare) {
+        out.push({ via: 'statement', unit: best.unit, count: best.count, share, chars: text.length });
+      }
+    }
+  }
+
+  // 2) 极短句轮换（多短句轮着写，每句占比都不高，第一把尺子抓不住）
+  if (cfg.rotation) {
+    const tail = (text.length > cfg.tailChars ? text.slice(-cfg.tailChars) : text).replace(DEGRADE_CODE_FENCE, ' ');
+    const rotParts = tail.split(DEGRADE_SPLIT).map((part) => part.trim()).filter(Boolean);
+    if (rotParts.length >= 25) {
+      let short = 0;
+      const counts = new Map();
+      for (const part of rotParts) {
+        if (degradeWordCount(part) <= 3) short += 1;
+        if (DEGRADE_MEANINGFUL.test(part)) counts.set(part, (counts.get(part) ?? 0) + 1);
+      }
+      const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+      const shortShare = short / rotParts.length;
+      const topShare = top.reduce((sum, [, n]) => sum + n, 0) / rotParts.length;
+      if (shortShare >= cfg.shortShareMin && topShare >= cfg.topUnitShareMin) {
+        out.push({
+          via: 'rotation',
+          unit: top[0]?.[0] ?? '',
+          count: top[0]?.[1] ?? 0,
+          share: topShare,
+          shortShare,
+          chars: text.length,
+        });
+      }
+    }
+  }
+
+  // 3) 碎片复读（「好。」「执行。」这类空话短句独占一行）
+  let run = 0;
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim().toLowerCase();
+    if (line.length === 0) { run = 0; continue; }
+    let hits = cfg.fragments.has(line) ? 1 : 0;
+    if (hits === 0 && cfg.inlineRepeat) {
+      let at = 0;
+      let pieces = 0;
+      let ok = true;
+      while (at < line.length) {
+        let size = 0;
+        for (const fragment of cfg.fragments) {
+          if (fragment.length > size && line.startsWith(fragment, at)) size = fragment.length;
+        }
+        if (size === 0) { ok = false; break; }
+        at += size;
+        pieces += 1;
+      }
+      hits = ok && pieces > 1 ? pieces : 0;
+    }
+    if (hits === 0) { run = 0; continue; }
+    run += hits;
+    if (run >= cfg.fragmentThreshold) {
+      out.push({ via: 'fragment', unit: rawLine.trim().slice(0, 20), count: run, share: 1, chars: text.length });
+      break;
+    }
+  }
+  return out;
+}
+
+/** 本轮（turn）的 assistant 消息：思考文本、可见正文、工具调用。 */
+function turnMessagesOf(session, turn) {
+  const reasoning = [];
+  const visible = [];
+  const calls = [];
+  for (const event of sessionEvents(session)) {
+    if (!event || event.type !== 'assistant/message') continue;
+    if (Number(event.data?.turn) !== turn) continue;
+    const message = eventMessage(event);
+    for (const block of Array.isArray(message?.content) ? message.content : []) {
+      if (!block) continue;
+      if (block.type === 'reasoning' && typeof block.text === 'string') reasoning.push(block.text);
+      else if (block.type === 'text' && typeof block.text === 'string') visible.push(block.text);
+      else if (block.type === 'tool-call') {
+        calls.push({
+          id: block.id,
+          name: block.name ?? 'tool',
+          args: typeof block.arguments === 'string' ? block.arguments : '',
+          turn,
+        });
+      }
+    }
+  }
+  return { reasoning: reasoning.join('\n'), visible: visible.join('\n'), calls };
+}
+
+function signatureOf(call) {
+  // 两处拿到参数的口径不同：turnMessagesOf 给原样串（args），toolCallsOf 给解析后的对象（另有 argText）。
+  // 统一按「原样串」比，才认得出是同一次动作。
+  const argText = typeof call?.argText === 'string' && call.argText.length > 0
+    ? call.argText
+    : (typeof call?.args === 'string' ? call.args : JSON.stringify(call?.args ?? {}));
+  return `${call?.name ?? 'tool'}\u0000${argText}`;
+}
+
+/** 同一轮里同工具同参数重复的次数（原地打转）。 */
+function repeatedCallsOf(calls, threshold) {
+  const counts = new Map();
+  for (const call of calls) {
+    const key = signatureOf(call);
+    if (!counts.has(key)) counts.set(key, { ...call, count: 0, ids: [] });
+    const entry = counts.get(key);
+    entry.count += 1;
+    entry.ids.push(call.id);
+  }
+  return [...counts.values()].filter((entry) => entry.count >= threshold);
+}
+
+/**
+ * 提醒文案：先说清「这不是她说的话」，再给事实和下一步。
+ * 不写备忘标记本身（会被 findMemo 当成她写的），只说「写备忘」。
+ */
+function degradeNoticeText({ signals, repeated, sessionHits, escalate, guard }) {
+  const lines = [
+    '[退化守望 · 插件写的，不是她说的话]',
+  ];
+  for (const signal of signals) {
+    const via = signal.via === 'statement' ? '复读' : signal.via === 'rotation' ? '极短句轮换' : '碎片复读';
+    lines.push(`· 思考段${via}：「${String(signal.unit).slice(0, 16)}」×${signal.count}，占 ${Math.round((signal.share ?? 1) * 100)}%`);
+  }
+  for (const repeat of repeated) {
+    const argText = repeat.args.length > 60 ? `${repeat.args.slice(0, 60)}…` : repeat.args;
+    lines.push(`· 同一动作做了 ${repeat.count} 次：${repeat.name} ${argText}`);
+  }
+  lines.push('这不是你的错，是上下文里的重复把近处注意力锁住了。下一步直接调用工具或直接回答，不要再复述计划；需要背景先 context_shadow read。');
+  if (escalate) {
+    lines.push(`这条会话今天已经是第 ${sessionHits} 次退化迹象。先写一份备忘（概要，不写流水账），然后换一个新会话继续——别在这里硬啃。`);
+  }
+  return lines.join('\n');
+}
+
+/** 往会话里写一条提醒（带 part，方便和她的原话区分）。 */
+function appendDegradeNotice(session, text) {
+  session.append('user/message', {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: SOURCE_KIND, part: 'degradation-watch' },
+  }, { surfaceOp: 'append' });
+}
+
+/** 补一条中文锚，紧挨下一轮（和裁剪后的 tail-anchor 同一个作用）。 */
+function appendDegradeAnchor(session, anchor) {
+  if (typeof anchor !== 'string' || anchor.length === 0) return null;
+  try {
+    const appended = session.append('user/message', {
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text: `[插件语言锚｜不是她说的话] ${anchor}` }],
+      source: { kind: SOURCE_KIND, part: 'tail-anchor' },
+    }, { surfaceOp: 'append' });
+    return appended.seq ?? null;
+  } catch (error) {
+    trace({ ev: 'degrade-anchor-error', error: String(error?.message ?? error) });
+    return null;
+  }
+}
+
+/**
+ * 把「同签名动作」更早的那些工具结果卸载（保留最近一次）。
+ * 只动工具结果，不动她说的话和她写的正文；受保护节点照旧跳过。
+ */
+async function dedupeRepeatedResults(ctx, root, session, inventory, guard, repeated, protectedSeqs) {
+  if (repeated.length === 0) return { applied: 0, released: 0, cutIds: [] };
+  const calls = toolCallsOf(session);
+  const wanted = new Set(repeated.map((repeat) => signatureOf(repeat)));
+  const items = inventory.items;
+  // 末尾节点可能是没有 turn 的用户消息，按全部节点的最大轮次才算得对
+  const maxTurn = items.reduce((m, it) => Math.max(m, it.turn ?? 0), 0);
+  // 同一签名只留最后一次的结果：谁在谁后面，按节点顺序算。
+  const lastIndexBySig = new Map();
+  for (const item of items) {
+    if (item.role !== 'tool') continue;
+    const info = toolResultInfo(session.eventAt(item.seq), calls);
+    const call = info ? calls.get(info.callId) : null;
+    if (!call) continue;
+    const sig = signatureOf(call);
+    if (!wanted.has(sig)) continue;
+    lastIndexBySig.set(sig, item.index);
+  }
+  const candidates = [];
+  for (const item of items) {
+    if (item.isReplacement || item.role !== 'tool') continue;
+    if (protectedSeqs.has(item.seq)) continue;
+    if (guard.toolProtectTurns > 0 && item.turn > maxTurn - guard.toolProtectTurns) continue;
+    const event = session.eventAt(item.seq);
+    if (event?.data?.message?.source?.part === 'noise-offload') continue;
+    const info = toolResultInfo(event, calls);
+    const call = info ? calls.get(info.callId) : null;
+    if (!info || !call) continue;
+    const sig = signatureOf(call);
+    if (!wanted.has(sig)) continue;
+    if (item.index >= (lastIndexBySig.get(sig) ?? 0)) continue;
+    if (!(info.chars >= 400)) continue;
+    candidates.push({ item, info });
+  }
+  let applied = 0;
+  let released = 0;
+  const cutIds = [];
+  for (const { item, info } of candidates.slice(0, 8)) {
+    try {
+      const cutId = `noise-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
+      const text = noiseNoticeText({
+        cutId,
+        tool: info.tool,
+        path: info.path,
+        chars: info.chars,
+        tokens: item.tokens,
+        text: info.text,
+        kind: 'repeated',
+      });
+      if (text.length > info.chars * 0.5 || info.chars - text.length < 400) continue;
+      writeNoiseEntry(root, session, { cutId, item, info, kind: 'repeated' });
+      replaceNoiseNode(session, { item, info, cutId, text, event: session.eventAt(item.seq) });
+      applied += 1;
+      released += item.tokens;
+      cutIds.push(cutId);
+    } catch (error) {
+      trace({ ev: 'degrade-dedupe-error', seq: item.seq, error: String(error?.message ?? error) });
+    }
+  }
+  return { applied, released, cutIds };
+}
+
+/**
+ * 退化守望：每轮 turn/end 跑一次，只看这一轮新增的 assistant 消息（零模型调用）。
+ *
+ * 动作分三层，越往下越轻不了手：
+ *   1. 提醒（写进会话，人和她下一轮都能看到）；
+ *   2. 中文锚（压英文漂移）；
+ *   3. 旧重复结果卸载（只动工具结果，省窗口，不动她的字）。
+ * 同一会话 30 分钟内第 escalateAfter 次命中时，提醒里直说「先写备忘、换会话」。
+ */
+export async function watchDegradation(ctx, root, session, event, guard, trimSettings, state) {
+  if (!guard.enabled) return null;
+  if (!session || typeof session.id !== 'string' || typeof session.append !== 'function') return null;
+  const turn = Number(event?.data?.turn);
+  if (!Number.isInteger(turn)) return null;
+
+  const { reasoning, visible, calls } = turnMessagesOf(session, turn);
+  const signals = degenerateSignals(reasoning, guard);
+  // 正文写得很长、很清楚时，思考段的一点重复先不动手（避免把正常长推理当退化）。
+  if (signals.length > 0 && visible.length > 600 && !signals.some((signal) => signal.via === 'statement' && signal.share >= 0.4)) {
+    signals.length = 0;
+  }
+  const repeated = repeatedCallsOf(calls, guard.toolRepeat);
+  if (signals.length === 0 && repeated.length === 0) {
+    trace({ ev: 'degrade-clean', turn, reasoningChars: reasoning.length, calls: calls.length });
+    return null;
+  }
+
+  // 同一会话的命中计数（内存，重启清零；只为升级提醒，不做惩罚）
+  const now = Date.now();
+  const record = state.get(session.id) ?? { hits: 0, lastAt: 0 };
+  if (now - record.lastAt > guard.escalateWindowMs) record.hits = 0;
+  record.hits += 1;
+  record.lastAt = now;
+  state.set(session.id, record);
+  const escalate = record.hits >= guard.escalateAfter;
+
+  trace({
+    ev: 'degrade-hit',
+    turn,
+    sessionHits: record.hits,
+    escalate,
+    signals: signals.map((signal) => ({ via: signal.via, unit: String(signal.unit).slice(0, 24), count: signal.count, share: Number((signal.share ?? 1).toFixed(3)) })),
+    repeated: repeated.map((repeat) => ({ name: repeat.name, count: repeat.count })),
+  });
+
+  if (guard.notify) {
+    try {
+      appendDegradeNotice(session, degradeNoticeText({ signals, repeated, sessionHits: record.hits, escalate, guard }));
+    } catch (error) {
+      trace({ ev: 'degrade-notice-error', error: String(error?.message ?? error) });
+    }
+  }
+  const anchorSeq = appendDegradeAnchor(session, trimSettings?.languageAnchor ?? '');
+
+  let dedupe = { applied: 0, released: 0, cutIds: [] };
+  if (repeated.length > 0) {
+    try {
+      const inventory = buildInventory(session, ctx.tokenMeter);
+      const protectedSeqs = protectedNodeSeqs(session, inventory, trimSettings ?? {}, toolCallsOf(session));
+      dedupe = await dedupeRepeatedResults(ctx, root, session, inventory, guard, repeated, protectedSeqs);
+    } catch (error) {
+      trace({ ev: 'degrade-dedupe-fail', error: String(error?.message ?? error) });
+    }
+  }
+
+  ctx.logger?.info?.(
+    `[context-compactor] 退化守望：第 ${turn} 轮命中 ${signals.length + repeated.length} 项`
+    + `${signals.length > 0 ? `（思考 ${signals[0].via}「${String(signals[0].unit).slice(0, 12)}」×${signals[0].count}）` : ''}`
+    + `${repeated.length > 0 ? `（重复动作 ${repeated[0].name} ×${repeated[0].count}，卸载 ${dedupe.applied} 条旧结果）` : ''}`
+    + `${escalate ? '；建议写备忘后换会话' : ''}`,
+  );
+
+  return { turn, signals, repeated, escalate, sessionHits: record.hits, anchorSeq, dedupe };
 }
 
 /**
@@ -3691,6 +4093,7 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     /^This is an automatically generated checkpoint/i.test(text) ||
     /^\[上下文裁剪\s*·/.test(text) ||
     /^\[上下文提醒\s*·/.test(text) ||
+    /^\[退化守望\s*·/.test(text) ||
     /^\)*\(Context trimmed/i.test(text);
   const firstUser = inventory.items.find(
     (item) =>
@@ -3957,9 +4360,11 @@ export function apply(ctx, config = {}) {
   // 2) 加载顺序屏障：preset 行 inject 这个服务，等它出现后才解析自己的配置。
   provideGateService(ctx, rewriteState);
 
-  // 3) 自动裁剪：turn/end 后检查压力，超过阈值从 #2 起裁一段。
+  // 3) 每轮收尾：先做退化守望（每轮都跑），再按压力提醒 / 裁剪。
   //    setImmediate 把 append 推迟到当前事件发布结束之后，避免 session 重入。
-  if (autoTrim.enabled && typeof ctx.on === 'function') {
+  const degradeGuard = degradationSettings(config);
+  const degradeState = new Map();
+  if ((autoTrim.enabled || degradeGuard.enabled) && typeof ctx.on === 'function') {
     ctx.on('session/event', (session, event) => {
       if (!event || event.type !== 'turn/end') return;
       if (!session || typeof session.id !== 'string') return;
@@ -3976,6 +4381,16 @@ export function apply(ctx, config = {}) {
       } catch (error) {
         trace({ ev: 'turn-end', seq: event.seq, error: String(error?.message ?? error) });
       }
+      // 0.2.27：退化守望每轮都跑，不吃自动裁剪的 15 分钟冷却——退化是这一轮的事。
+      if (degradeGuard.enabled) {
+        setImmediate(() => {
+          watchDegradation(ctx, root, session, event, degradeGuard, autoTrim, degradeState).catch((error) => {
+            ctx.logger?.warn?.(`[context-compactor] 退化守望失败：${error?.message ?? error}`);
+            trace({ ev: 'degrade-error', error: String(error?.stack ?? error?.message ?? error) });
+          });
+        });
+      }
+      if (!autoTrim.enabled) return;
       if (Date.now() - (autoCooldowns.get(session.id) ?? 0) < AUTO_COOLDOWN_MS) return;
       // 提醒和裁剪都必须等这一轮 turn/end 发布结束：直接在回调里 append 会被
       // 「session append cannot reenter while another append is being published」挡掉

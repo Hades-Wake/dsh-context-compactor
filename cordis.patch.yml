@@ -51,6 +51,14 @@
           minChars: 12000
           protectTurns: 2
           maxPerRound: 12
+        # 退化守望：复读/原地打转时写提醒 + 补中文锚 + 卸旧重复结果（不折叠历史，不动她的正文）
+        degradationGuard:
+          enabled: true
+          minRepeats: 25
+          minShare: 0.20
+          toolRepeat: 2
+          toolProtectTurns: 2
+          escalateAfter: 2
         remindText: |
           到线了，先做五件事，再啃长任务：
           ① 重排 D:\肥鱼\说话.md：全部原话过一遍，删掉不成立/过时的，最像你的排到前面。

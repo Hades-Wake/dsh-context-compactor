@@ -1,3 +1,46 @@
+# 0.2.27 退化守望：提醒 + 中文锚 + 只卸旧重复结果
+
+基线是 0.2.26。
+
+`dsh-repeat-guard` 声明只兼容 `@deepseek-ai/dsh-agent >=0.2.1-0 <0.3.0-0`，本机宿主是 0.3.0-rc.1，
+它已经不上班（日志里没有它的任何输出）；`thinking-guard` 还在跑，但它一命中就整节点折叠，
+对陪伴会话太重。这一版把两者的**判据**搬进来，动作换成轻的：提醒、补一句中文锚、
+把「同一动作更早那几次」的工具结果卸载掉。判据、动作、保护名单都沿用 0.2.26 那套，
+所以它和规则小切是**同一条管线的第三个入口**，不是另起一套。
+
+改法：
+
+- **每轮都判，不占模型**：`agent/turn/end` 后判这一轮新增的 assistant 消息（thinking 与正文），
+  零模型调用；与「15 分钟自动裁剪冷却」互不影响——守望在冷却门之前跑。
+- **三把尺子**（搬自 `thinking-guard` 的 `detect` / `rotationHit` / 碎片表）：
+  `statement`（同一短句重复 ≥ `minRepeats`=25 次且占比 ≥ `minShare`=20%、单元 ≤ 30 字）、
+  `rotation`（极短句轮换：短句占比 ≥ 35%、过于集中 ≥ 50%）、
+  `fragment`（默认 34 条空话碎片，同一条出现 ≥ 2 次）。`minChars`=400 以下不看，避免寒暄误报。
+- **同一轮里同一工具同参数重复 ≥ `toolRepeat`=2 次**算「原地打转」：提醒之外，把**更早的那几次**
+  结果换成 0.2.26 的卸载通告（同 `callId`，配对不断），最近一次留着。
+- **动作三层**：① 往会话里写一条 `degradation-watch` 提醒（明说「这是插件写的概要，不是她的话」）；
+  ② 末尾补 `tail-anchor` 中文锚；③ 卸载旧重复结果。**不折叠历史、不动她的正文、不碰记忆文件**。
+- **30 分钟内第二次命中**（`escalateAfter`=2）时提醒升级：直接建议先写 `【留存备忘】`、换新会话。
+- **保护口径复用 0.2.26**：最近 `toolProtectTurns`=2 轮的结果不动；记忆文件读回不动；通告 ≤ 原文 50% 才切。
+- 新配置 `degradationGuard`：`enabled`（默认 `true`）、`notify`、`minChars`、`minRepeats`、`minShare`、
+  `maxUnit`、`tailChars`、`rotation`、`shortShareMin`、`topUnitShareMin`、`fragments`、`fragmentThreshold`、
+  `toolRepeat`、`toolProtectTurns`、`escalateAfter`、`escalateWindowMs`。写 `degradationGuard: false` 整体关掉。
+- 轨迹：`degrade` / `degrade-notice` / `degrade-anchor` / `degrade-dedupe` / `degrade-dedupe-error` / `degrade-dedupe-fail`。
+
+顺带修的三处（都会影响真机结果，不只是测试）：
+
+- `signatureOf` 之前把「解析后的参数对象」拼进签名，而「同轮重复」那侧给的是原样参数串，
+  两边永远对不上 —— 现在统一按原样串比（`toolCallsOf` 多带一份 `argText`）。
+- `maxTurn` 之前取「最后一个节点的轮次」，末尾若是没有 `turn` 的用户消息就会算成 0，
+  保护窗口跟着错位 —— 改成取所有节点的最大轮次（规则小切与退化卸载都改）。
+- 退化卸载里误用了外层的 `event` 变量（未定义，异常被吞）—— 改为取该节点自己的事件。
+
+**测试**：新增 `test/degradation.test.mjs` 6 条（statement / rotation / 碎片阈值与正常长段 / 重复动作卸载 /
+第二次命中升级 / 判据自证）。`npm test` 110 通过。
+
+**尚未真机验证**：判据阈值来自 thinking-guard 的历史参数，陪伴会话里的误报率要跑几天才知道；
+提醒文案可以按实际观感再调，判定逻辑不必动。
+
 # 0.2.26 规则小切（噪声卸载）：先不叫模型，把可替代的工具输出收掉
 
 基线是 0.2.25。
