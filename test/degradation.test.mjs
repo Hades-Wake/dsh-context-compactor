@@ -189,7 +189,8 @@ test('同一会话第二次命中：提醒里直接建议写备忘、换会话',
 
   const first = addTurn(session, 1, { reasoning });
   await watchDegradation(ctx, root, session, first, guard, {}, state);
-  const second = addTurn(session, 2, { reasoning });
+  // 换一个迹象才算「又一次」；同一个迹象连着来只会提醒一次（防刷屏，见下一条测试）
+  const second = addTurn(session, 2, { reasoning: Array.from({ length: 30 }, () => '嗯。').join('\n') });
   const result = await watchDegradation(ctx, root, session, second, guard, {}, state);
   assert.equal(result.escalate, true);
   const notices = noticesOf(session);
@@ -203,4 +204,20 @@ test('degenerateSignals：判据能单独自证（不依赖会话）', () => {
   assert.ok(loop.some((hit) => hit.via === 'statement'));
   const prose = '现在先把 0.2.26 的小切接回主流程，再决定要不要提前阈值；如果只是提醒就不该动窗口。'.repeat(8);
   assert.equal(degenerateSignals(prose, guard).length, 0);
+});
+
+test('同一迹象连着好几轮：只提醒一次，别把提醒本身刷成噪声', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-degrade-'));
+  const ctx = makeCtx();
+  const session = new LocalSession('degrade-repeat-notice');
+  const state = new Map();
+  const guard = degradationSettings({ degradationGuard: { minChars: 10 } });
+  const reasoning = Array.from({ length: 30 }, () => '好。').join('\n');
+
+  for (const turn of [1, 2, 3]) {
+    const event = addTurn(session, turn, { reasoning });
+    await watchDegradation(ctx, root, session, event, guard, {}, state);
+  }
+  assert.equal(noticesOf(session).length, 1, '同一个迹象只写一条提醒');
+  fs.rmSync(root, { recursive: true, force: true });
 });

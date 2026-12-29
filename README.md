@@ -161,6 +161,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
       toolRepeat: 2                   # 同一轮里同工具同参数重复几次算「原地打转」
       toolProtectTurns: 2             # 最近几轮的旧结果不动
       escalateAfter: 2                # 30 分钟内第几次命中时，提醒升级为「先写备忘、换会话」
+      noticeRepeatMs: 600000          # 同一迹象连着好几轮都在时，提醒最多多久写一次
     remindAt: 0.65                    # 可选，到这条线先在会话里发一条提醒（「保存自己」）；0 关闭
     remindCooldownMs: 1800000         # 可选，同一会话两次提醒的最小间隔，默认 30 分钟
     remindText: ""                    # 可选，提醒正文；支持 {{percent}} / {{threshold}} 占位

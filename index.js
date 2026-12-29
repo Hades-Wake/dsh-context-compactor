@@ -2471,6 +2471,8 @@ export function degradationSettings(config) {
     notify: raw.notify !== false,
     escalateAfter: int(raw.escalateAfter, 2, 1),
     escalateWindowMs: int(raw.escalateWindowMs, 30 * 60_000, 1_000),
+    // 同一迹象连着好几轮都在时，提醒本身也别刷屏：默认 10 分钟内只写一次。
+    noticeRepeatMs: int(raw.noticeRepeatMs, 10 * 60_000, 0),
   };
 }
 
@@ -2767,10 +2769,23 @@ export async function watchDegradation(ctx, root, session, event, guard, trimSet
 
   // 同一会话的命中计数（内存，重启清零；只为升级提醒，不做惩罚）
   const now = Date.now();
-  const record = state.get(session.id) ?? { hits: 0, lastAt: 0 };
+  if (state.size > 200) {
+    // 会话开得多也别让这张表一直长：清掉最老的几条。
+    const oldest = [...state.entries()].sort((a, b) => (a[1].lastAt ?? 0) - (b[1].lastAt ?? 0)).slice(0, 50);
+    for (const [key] of oldest) state.delete(key);
+  }
+  const record = state.get(session.id) ?? { hits: 0, lastAt: 0, lastSig: '', lastNoticeAt: 0 };
   if (now - record.lastAt > guard.escalateWindowMs) record.hits = 0;
-  record.hits += 1;
+  // 同一个迹象连着好几轮都在：只提醒一次，别每轮往窗口里塞一条（本来就该省窗口）。
+  const sigKey = signals.map((signal) => `${signal.via}:${signal.unit}:${signal.count}`).join('|')
+    + '#' + repeated.map((repeat) => `${repeat.name}:${repeat.args}:${repeat.count}`).join('|');
+  const sameSig = record.lastSig === sigKey && now - (record.lastNoticeAt ?? 0) < guard.noticeRepeatMs;
+  if (!sameSig) record.hits += 1;
   record.lastAt = now;
+  if (!sameSig) {
+    record.lastSig = sigKey;
+    record.lastNoticeAt = now;
+  }
   state.set(session.id, record);
   const escalate = record.hits >= guard.escalateAfter;
 
@@ -2783,14 +2798,14 @@ export async function watchDegradation(ctx, root, session, event, guard, trimSet
     repeated: repeated.map((repeat) => ({ name: repeat.name, count: repeat.count })),
   });
 
-  if (guard.notify) {
+  if (guard.notify && !sameSig) {
     try {
       appendDegradeNotice(session, degradeNoticeText({ signals, repeated, sessionHits: record.hits, escalate, guard }));
     } catch (error) {
       trace({ ev: 'degrade-notice-error', error: String(error?.message ?? error) });
     }
   }
-  const anchorSeq = appendDegradeAnchor(session, trimSettings?.languageAnchor ?? '');
+  const anchorSeq = sameSig ? null : appendDegradeAnchor(session, trimSettings?.languageAnchor ?? '');
 
   let dedupe = { applied: 0, released: 0, cutIds: [] };
   if (repeated.length > 0) {

@@ -22,9 +22,11 @@
   ② 末尾补 `tail-anchor` 中文锚；③ 卸载旧重复结果。**不折叠历史、不动她的正文、不碰记忆文件**。
 - **30 分钟内第二次命中**（`escalateAfter`=2）时提醒升级：直接建议先写 `【留存备忘】`、换新会话。
 - **保护口径复用 0.2.26**：最近 `toolProtectTurns`=2 轮的结果不动；记忆文件读回不动；通告 ≤ 原文 50% 才切。
+- **提醒不刷屏**：同一个迹象连着好几轮都在时，10 分钟内只写一条（`noticeRepeatMs`），也不重复补中文锚；
+  同一迹象不计入升级计数（升级看的是「又出现新的一次退化」，不是同一条复读被数三遍）。
 - 新配置 `degradationGuard`：`enabled`（默认 `true`）、`notify`、`minChars`、`minRepeats`、`minShare`、
   `maxUnit`、`tailChars`、`rotation`、`shortShareMin`、`topUnitShareMin`、`fragments`、`fragmentThreshold`、
-  `toolRepeat`、`toolProtectTurns`、`escalateAfter`、`escalateWindowMs`。写 `degradationGuard: false` 整体关掉。
+  `toolRepeat`、`toolProtectTurns`、`escalateAfter`、`escalateWindowMs`、`noticeRepeatMs`。写 `degradationGuard: false` 整体关掉。
 - 轨迹：`degrade` / `degrade-notice` / `degrade-anchor` / `degrade-dedupe` / `degrade-dedupe-error` / `degrade-dedupe-fail`。
 
 顺带修的三处（都会影响真机结果，不只是测试）：
@@ -35,8 +37,8 @@
   保护窗口跟着错位 —— 改成取所有节点的最大轮次（规则小切与退化卸载都改）。
 - 退化卸载里误用了外层的 `event` 变量（未定义，异常被吞）—— 改为取该节点自己的事件。
 
-**测试**：新增 `test/degradation.test.mjs` 6 条（statement / rotation / 碎片阈值与正常长段 / 重复动作卸载 /
-第二次命中升级 / 判据自证）。`npm test` 110 通过。
+**测试**：新增 `test/degradation.test.mjs` 7 条（statement / rotation / 碎片阈值与正常长段 / 重复动作卸载 /
+第二次命中升级 / 判据自证）。`npm test` 111 通过。
 
 **尚未真机验证**：判据阈值来自 thinking-guard 的历史参数，陪伴会话里的误报率要跑几天才知道；
 提醒文案可以按实际观感再调，判定逻辑不必动。
