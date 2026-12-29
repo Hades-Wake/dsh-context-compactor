@@ -1603,6 +1603,14 @@ function pickSummaryTarget(llmService, session, opts = {}) {
   }
   const routedProvider = typeof routed?.provider === 'string' ? routed.provider : '';
 
+  // 只指定模型、没指定 provider（自检时最常用）：挂在会话当前 provider 上，或第一家能用的。
+  if (explicitModel.length > 0 && explicitProvider.length === 0) {
+    const host = routedProvider.length > 0
+      ? routedProvider
+      : providers.map((provider) => provider?.id).find((id) => typeof id === 'string' && id.length > 0);
+    if (host) return { provider: host, model: explicitModel, source: 'probe-model' };
+  }
+
   // 摘要是低频操作，质量够用就行：同一个 provider 里优先挑便宜、不开推理的型号。
   if (routedProvider.length > 0) {
     const entry = providers.find((provider) => provider?.id === routedProvider);
@@ -3261,6 +3269,8 @@ function buildTools(ctx, root, options = {}) {
         chars: { type: 'integer', description: '取最近多少字符的对话当输入，默认 6000，范围 500–20000。' },
         style: { type: 'string', enum: ['chat', 'work'], description: '摘要风格，默认跟随配置。' },
         timeout_ms: { type: 'integer', description: '超时毫秒，默认跟随配置（60s）。' },
+        provider: { type: 'string', description: '临时指定 provider 试一次（不写配置），默认跟随配置/会话路由。' },
+        model: { type: 'string', description: '临时指定 model 试一次（不写配置），如 deepseek-chat / deepseek-flash。' },
       },
       required: [],
     },
@@ -3289,8 +3299,8 @@ function buildTools(ctx, root, options = {}) {
         timeoutMs: Number.isFinite(args.timeout_ms) ? args.timeout_ms : summaryTimeoutMs,
         summaryStyle: style,
         summaryPrompt,
-        summaryProvider,
-        summaryModel,
+        summaryProvider: typeof args.provider === 'string' && args.provider.trim() ? args.provider.trim() : summaryProvider,
+        summaryModel: typeof args.model === 'string' && args.model.trim() ? args.model.trim() : summaryModel,
       });
       const ms = result.ms ?? Date.now() - startedAt;
       if (result.ok !== true) {

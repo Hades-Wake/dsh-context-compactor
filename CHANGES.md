@@ -1,3 +1,13 @@
+# 0.2.29 自检可以临时换型号，A/B 一次不用改配置
+
+基线是 0.2.28。
+
+`context_summary_probe` 加了两个临时参数：`provider` / `model`。只给 `model` 时挂在会话当前的 provider 上试一次，不写配置、不改路由——用来在不重启、不改 `summaryModel` 的情况下，比较「同一个摘要任务，便宜型号为什么出 0 字、换一个型号行不行」。
+
+顺带给 `pickSummaryTarget` 加了一条 `probe-model` 分支：以前只认「provider + model 都给」才算显式指定，只给 model 会被静默忽略、退回便宜型号，自检就测不到想测的那个型号。
+
+测试 118 通过（新增断言并进原有自检用例：只给 `model` 时输出里出现该型号、且只调一次）。
+
 # 0.2.28 摘要能不能出正文，先给一个能验的工具；手动裁剪不再绕过保护
 
 基线是 0.2.27。这一版没有新功能面，只有「把 0.2.27 审计出来的坑填上」+「把 0.2.24 修过的摘要路径真正验一次」。
@@ -1120,6 +1130,7 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 ```
 node --test test/core.test.mjs test/eng-debt.test.mjs test/target-pressure.test.mjs   # 41 pass
 ```
+
 
 
 

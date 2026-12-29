@@ -125,6 +125,8 @@ retention: { maxPerSession: 0, maxAgeDays: 0, maxTotalBytes: 0 }
 { "chars": 6000 }
 ```
 
+0.2.29 起可以临时换型号试，不写配置：`{ "chars": 6000, "model": "deepseek-chat" }`（只给 `model` 时挂在会话当前 provider 上）；`provider` 也可以一起给。
+
 ### `context_shadow`
 
 - `action: "list"`：列出当前会话的裁剪存档

@@ -269,6 +269,12 @@ test('context_summary_probe：真调一次模型但不改会话、不写存档',
   assert.equal(calls.length, 1);
   assert.deepEqual([...session.surface.nodes], before);
   assert.equal(fs.existsSync(path.join(root, session.id)), false);
+
+  // 只给 model、不给 provider 时，挂在会话当前 provider 上试——用来 A/B 换型号。
+  calls.length = 0;
+  const swapped = await invoke(harness, 'context_summary_probe', { chars: 800, model: 'deepseek-chat' }, session);
+  assert.match(swapped, /deepseek-chat/);
+  assert.equal(calls.length, 1);
 });
 
 test('dry_run changes nothing and writes no shadow', async (t) => {
