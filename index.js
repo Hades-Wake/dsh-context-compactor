@@ -3513,7 +3513,7 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
       });
       if (afterRatio !== null && afterRatio < settings.threshold) {
         pressure = { totalTokens: estimatedTotal, contextWindow: pressure.contextWindow, ratio: afterRatio };
-        const reason = `规则小切 ${noise.applied} 条，释放约 ${formatInt(Math.round(noise.released * realScale))} tokens，压力估算 ${(afterRatio * 100).toFixed(1)}%，未调用模型`;
+        const reason = `规则小切 ${noise.applied} 条，释放约 ${formatInt(Math.round(noise.released * realScale))} tokens，压力估算 ${(afterRatio * 100).toFixed(1)}%，未调用模型（小切会改提示词前缀，下一次请求要重新预填，所以只切省得多的）`;
         noteAutoTrimStatus(session.id, { ok: true, reason, ratio: afterRatio, summarySource: 'none' });
         ctx.logger?.info?.(`[context-compactor] ${reason}`);
         cooldowns.set(session.id, Date.now());
@@ -3646,7 +3646,7 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   if (protectedSeqs.size > 0) {
     const clipped = clipPlanAgainstProtected(inventory, plan, protectedSeqs);
     if (clipped.blocked === 'protected') {
-      const reason = '裁剪区间里全是受保护节点（记忆文件读回/最近几轮/今天尚未写日记），没动';
+      const reason = '裁剪区间的边界卡在受保护节点（记忆文件的读回 / 开头几条 / 替身消息）上，没动';
       noteAutoTrimStatus(session.id, { ok: false, reason, ratio: pressure.ratio });
       trace({ ev: 'trim-blocked-protected', startIdx: plan.startIdx, endIdx: plan.endIdx });
       ctx.logger?.warn?.(`[context-compactor] ${reason}`);
@@ -3661,6 +3661,8 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
         releasedEst: Math.round(clipped.released),
       });
       plan = clipped;
+      // 前收之后没裁过她那份备忘录，就不该再把原文搬进替身消息（否则窗口里两份）。
+      if (memoCarry && memoPos !== null && plan.endIdx < memoPos) memoCarry = null;
     }
   }
 
