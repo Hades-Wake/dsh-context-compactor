@@ -3491,6 +3491,8 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   // 真实口径 / 估算口径的比值：小切释放的是估算 token，换算回真实压力才不虚报。
   const realScale = pressure.totalTokens > 0 && itemSumBefore > 0 ? pressure.totalTokens / itemSumBefore : 1;
 
+  let noiseApplied = 0;
+  let noiseReleasedReal = 0;
   // 0.2.26：先做规则小切（不调模型）。压回线下就整轮不叫模型；
   // 压不回也先把噪声切掉，模型摘要的输入更干净、改写量更小。
   // 只动工具输出，她的原话、正文、备忘、记忆文件的读回都不碰。
@@ -3635,7 +3637,8 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
     const keepText = settings.keepHead > 0 ? `（要求保留开头 ${settings.keepHead} 条）` : '';
     const memoText = memo && memoPos !== null ? `（不越过 #${memo.index} 的备忘录）` : '';
     const want = wantTokens === null ? `${Math.round(AUTO_RELEASE_RATIO * 100)}%` : `${formatInt(Math.round(wantTokens))} tokens`;
-    const reason = `超线但找不到配对平衡、能释放 ${want} 的安全断点${keepText}${memoText}`;
+    const noiseNote = noiseApplied > 0 ? `；已先规则小切 ${noiseApplied} 条（约 ${formatInt(noiseReleasedReal)} tokens）` : '';
+    const reason = `超线但找不到配对平衡、能释放 ${want} 的安全断点${keepText}${memoText}${noiseNote}`;
     noteAutoTrimStatus(session.id, { ok: false, reason, ratio: pressure.ratio });
     ctx.logger?.warn?.(`[context-compactor] pressure ${(pressure.ratio * 100).toFixed(1)}% over threshold, ${reason}`);
     return null;
@@ -3646,7 +3649,8 @@ export async function maybeAutoTrim(ctx, root, session, settings, cooldowns) {
   if (protectedSeqs.size > 0) {
     const clipped = clipPlanAgainstProtected(inventory, plan, protectedSeqs);
     if (clipped.blocked === 'protected') {
-      const reason = '裁剪区间的边界卡在受保护节点（记忆文件的读回 / 开头几条 / 替身消息）上，没动';
+      const noiseNote = noiseApplied > 0 ? `；已先规则小切 ${noiseApplied} 条（约 ${formatInt(noiseReleasedReal)} tokens）` : '';
+      const reason = `裁剪区间的边界卡在受保护节点（记忆文件的读回 / 开头几条 / 替身消息）上，没动${noiseNote}`;
       noteAutoTrimStatus(session.id, { ok: false, reason, ratio: pressure.ratio });
       trace({ ev: 'trim-blocked-protected', startIdx: plan.startIdx, endIdx: plan.endIdx });
       ctx.logger?.warn?.(`[context-compactor] ${reason}`);
